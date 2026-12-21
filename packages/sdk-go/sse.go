@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,9 +26,13 @@ type SSEClient struct {
 	stopChan  chan struct{}
 
 	onFlags    func(map[string]bool)
+	onRefresh  func()
 	onError    func(error)
 	onConnect  func()
 	reconnects int
+	// idleTimeout: see sseIdleTimeout. Copied at creation, so the client
+	// never reads the package variable concurrently.
+	idleTimeout time.Duration
 }
 
 // SSEEvent represents a parsed SSE event.
@@ -50,6 +55,8 @@ func NewSSEClient(config Config) *SSEClient {
 		client:   &http.Client{Timeout: 0}, // No timeout for SSE
 		url:      sseURL,
 		stopChan: make(chan struct{}),
+
+		idleTimeout: sseIdleTimeout,
 	}
 }
 
@@ -58,6 +65,16 @@ func (s *SSEClient) OnFlags(fn func(map[string]bool)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onFlags = fn
+}
+
+// OnRefresh sets the callback invoked when the server says the flags changed
+// ("flag-changed") or a connection (re)starts ("init"). When set, "init" no
+// longer replaces the flags directly: the caller refetches them, so values are
+// evaluated by the same endpoint as polling.
+func (s *SSEClient) OnRefresh(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onRefresh = fn
 }
 
 // OnError sets the callback for errors.
@@ -114,6 +131,14 @@ func (s *SSEClient) connectLoop(ctx context.Context) {
 
 		err := s.connect(ctx)
 		if err != nil {
+			// Closing cancels the request: that error is the shutdown, not a fault.
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.stopChan:
+				return
+			default:
+			}
 			s.mu.Lock()
 			s.connected = false
 			s.reconnects++
@@ -141,8 +166,16 @@ func (s *SSEClient) connectLoop(ctx context.Context) {
 				backoff = maxBackoff
 			}
 		} else {
-			// Reset backoff on successful connection
+			// The stream ended cleanly (server or proxy closed it): reconnect after
+			// a short pause, so a server that keeps closing cannot cause a hot loop.
 			backoff = 1 * time.Second
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.stopChan:
+				return
+			case <-time.After(backoff):
+			}
 		}
 	}
 }
@@ -164,7 +197,19 @@ func (s *SSEClient) connect(ctx context.Context) error {
 
 	u.RawQuery = q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	// A stream that goes silent (dead upstream behind a proxy that keeps the
+	// TCP connection open) would look connected forever: drop it when nothing,
+	// not even the server's keepalive, arrives within sseIdleTimeout.
+	connCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var idle atomic.Bool
+	watchdog := time.AfterFunc(s.idleTimeout, func() {
+		idle.Store(true)
+		cancel()
+	})
+	defer watchdog.Stop()
+
+	req, err := http.NewRequestWithContext(connCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -177,6 +222,9 @@ func (s *SSEClient) connect(ctx context.Context) error {
 
 	resp, err := s.client.Do(req)
 	if err != nil {
+		if idle.Load() {
+			return fmt.Errorf("no response within %s", s.idleTimeout)
+		}
 		return fmt.Errorf("connection failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -192,14 +240,33 @@ func (s *SSEClient) connect(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 
-	return s.readEvents(ctx, resp.Body)
+	err = s.readEvents(connCtx, resp.Body, func() { watchdog.Reset(s.idleTimeout) })
+
+	s.mu.Lock()
+	s.connected = false
+	s.mu.Unlock()
+
+	if idle.Load() {
+		return fmt.Errorf("stream silent for %s, reconnecting", s.idleTimeout)
+	}
+	return err
 }
 
-func (s *SSEClient) readEvents(ctx context.Context, body io.Reader) error {
+// maxSSELineBytes bounds one SSE line. rules-full carries every flag with its
+// rules on a single data line, which outgrows bufio.Scanner's 64 KiB default.
+const maxSSELineBytes = 16 << 20
+
+// sseIdleTimeout is how long a stream may stay silent before it is dropped.
+// The server sends a keepalive every 30 s; a variable so tests can shorten it.
+var sseIdleTimeout = 75 * time.Second
+
+func (s *SSEClient) readEvents(ctx context.Context, body io.Reader, onLine func()) error {
 	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
 	var event SSEEvent
 
 	for scanner.Scan() {
+		onLine()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -248,7 +315,15 @@ func (s *SSEClient) readEvents(ctx context.Context, body io.Reader) error {
 func (s *SSEClient) handleEvent(event SSEEvent) {
 	s.mu.RLock()
 	onFlags := s.onFlags
+	onRefresh := s.onRefresh
 	s.mu.RUnlock()
+
+	// The server sends "init" on every (re)connect and "flag-changed" after each
+	// change, with the flag cache already dropped: a refetch sees the new value.
+	if onRefresh != nil && (event.Event == "init" || event.Event == "flag-changed") {
+		onRefresh()
+		return
+	}
 
 	if onFlags == nil {
 		return
@@ -285,10 +360,9 @@ func (s *SSEClient) handleEvent(event SSEEvent) {
 		onFlags(map[string]bool{data.Key: data.Enabled})
 
 	case "flag-changed":
-		// Signal to refresh all flags
-		// This is typically used when multiple flags change at once
+		// Without OnRefresh nobody can refetch: say it.
 		if s.config.Logger != nil {
-			s.config.Logger.Debug("flag-changed event received, caller should refresh")
+			s.config.Logger.Debug("flag-changed event received, no OnRefresh callback set")
 		}
 	}
 }

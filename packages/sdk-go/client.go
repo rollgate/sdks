@@ -42,8 +42,17 @@ type Client struct {
 	telemetryCollector *TelemetryCollector
 
 	stopPolling chan struct{}
-	ready       bool
-	streaming   bool
+	// Streaming only: the stream's own context (Init's ctx may carry a deadline)
+	// and the coalesced "refetch now" signal sent by SSE events.
+	streamCancel  context.CancelFunc
+	refreshSignal chan struct{}
+	// Fetches are numbered when they start; a response is applied only if no
+	// fetch started later has been applied, so a slow old answer cannot win.
+	fetchSeq   uint64
+	appliedSeq uint64
+	closed     bool
+	ready      bool
+	streaming  bool
 
 	// Circuit breaker callbacks
 	onCircuitOpenCallbacks  []func()
@@ -197,6 +206,13 @@ func (c *Client) Initialize(ctx context.Context) error {
 }
 
 func (c *Client) initializeWithSSE(ctx context.Context) error {
+	c.mu.RLock()
+	closed := c.closed
+	c.mu.RUnlock()
+	if closed {
+		return ErrClientClosed
+	}
+
 	// First, fetch flags via HTTP to have them immediately available
 	if err := c.Refresh(ctx); err != nil {
 		// If we have cached data, we can continue
@@ -218,11 +234,32 @@ func (c *Client) initializeWithSSE(ctx context.Context) error {
 		sseConfig.BaseURL = c.config.SSEURL
 	}
 
-	c.sseClient = NewSSEClient(sseConfig)
-	c.sseClient.SetUser(c.user)
+	// The stream outlives Init: it must not inherit Init's deadline, so only
+	// Close stops it. Set up under the lock Close takes, so a Close before or
+	// during Init cannot miss it, and a second Init cannot open a second stream.
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return ErrClientClosed
+	}
+	if c.sseClient != nil {
+		c.mu.Unlock()
+		return nil
+	}
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	sse := NewSSEClient(sseConfig)
+	sse.SetUser(c.user)
+	c.sseClient = sse
+	c.streamCancel = streamCancel
+	c.refreshSignal = make(chan struct{}, 1)
+	c.streaming = true
+	c.mu.Unlock()
 
-	// Set up flag update handler
-	c.sseClient.OnFlags(func(flags map[string]bool) {
+	go c.runStreamRefresher(streamCtx)
+	sse.OnRefresh(c.requestStreamRefresh)
+
+	// Legacy events ("flags", "flag-update") still carry values directly.
+	sse.OnFlags(func(flags map[string]bool) {
 		c.mu.Lock()
 		// Merge flags (for single flag updates) or replace (for full updates)
 		if len(flags) == 1 {
@@ -239,24 +276,79 @@ func (c *Client) initializeWithSSE(ctx context.Context) error {
 		c.mu.Unlock()
 	})
 
-	c.sseClient.OnError(func(err error) {
+	sse.OnError(func(err error) {
 		if c.config.Logger != nil {
 			c.config.Logger.Warn("SSE error", "error", err)
 		}
 	})
 
-	c.sseClient.OnConnect(func() {
+	sse.OnConnect(func() {
 		if c.config.Logger != nil {
 			c.config.Logger.Info("SSE connected")
 		}
 	})
 
-	c.mu.Lock()
-	c.streaming = true
-	c.mu.Unlock()
+	// Polling covers the time the stream is down (refused, cut, reconnecting).
+	if c.config.RefreshInterval > 0 {
+		go c.startPolling()
+	}
 
 	// Start SSE in background for updates (non-blocking)
-	return c.sseClient.Connect(ctx)
+	return sse.Connect(streamCtx)
+}
+
+// requestStreamRefresh asks for a refetch without blocking the stream reader.
+// A signal arriving while a refetch runs stays buffered, so it is not lost.
+func (c *Client) requestStreamRefresh() {
+	select {
+	case c.refreshSignal <- struct{}{}:
+	default:
+	}
+}
+
+// streamRetryMax caps the wait between attempts after a failed refetch.
+const streamRetryMax = 30 * time.Second
+
+func (c *Client) runStreamRefresher(ctx context.Context) {
+	retry := time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.refreshSignal:
+		}
+		rctx, cancel := context.WithTimeout(ctx, c.config.Timeout)
+		// Not Refresh: its dedup would hand back a fetch already in flight,
+		// started before the change this signal announces.
+		err := c.fetchFlags(rctx)
+		cancel()
+		if err == nil {
+			retry = time.Second
+			continue
+		}
+		if c.config.Logger != nil {
+			c.config.Logger.Warn("failed to refresh flags after stream event, retrying", "error", err, "in", retry)
+		}
+		// Polling is paused while the stream is up: without a retry the change
+		// would stay unseen until the next event.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(retry):
+		}
+		if retry *= 2; retry > streamRetryMax {
+			retry = streamRetryMax
+		}
+		c.requestStreamRefresh()
+	}
+}
+
+// streamConnected reports whether an SSE stream is live, so polling can pause.
+func (c *Client) streamConnected() bool {
+	c.mu.RLock()
+	sse := c.sseClient
+	c.mu.RUnlock()
+	return sse != nil && sse.IsConnected()
 }
 
 // evalOptions holds per-evaluation override options.
@@ -510,11 +602,27 @@ func (c *Client) GetTelemetryStats() (flagCount, evaluationCount int) {
 
 // Close stops background polling/streaming and releases resources.
 func (c *Client) Close() {
+	// Idempotent, and taken under the lock initializeWithSSE uses: a stream
+	// set up before this point is stopped below, none can start after.
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	sse := c.sseClient
+	streamCancel := c.streamCancel
+	c.mu.Unlock()
+
 	c.eventCollector.Stop()
 	c.telemetryCollector.Stop()
 	close(c.stopPolling)
-	if c.sseClient != nil {
-		c.sseClient.Close()
+	if sse != nil {
+		sse.Close()
+	}
+	if streamCancel != nil {
+		// Also unblocks a stream read waiting for the next line.
+		streamCancel()
 	}
 }
 
@@ -579,12 +687,20 @@ func (c *Client) fetchFlags(ctx context.Context) error {
 }
 
 func (c *Client) doFetchRequest(ctx context.Context, statusCode *int) error {
+	return c.doFetch(ctx, statusCode, true)
+}
+
+// doFetch sends If-None-Match only when useETag is set: the refetch after a
+// 304 that could not be confirmed goes without it, so it cannot loop on 304s.
+func (c *Client) doFetch(ctx context.Context, statusCode *int, useETag bool) error {
 	u, err := url.Parse(c.config.BaseURL + "/api/v1/sdk/flags")
 	if err != nil {
 		return NewNetworkError("invalid URL", err)
 	}
 
-	c.mu.RLock()
+	// The sequence number is taken in the same lock that reads the user and
+	// the ETag, so it orders requests by the state they were built from.
+	c.mu.Lock()
 	q := u.Query()
 	if c.user != nil && c.user.ID != "" {
 		q.Set("user_id", c.user.ID)
@@ -592,7 +708,13 @@ func (c *Client) doFetchRequest(ctx context.Context, statusCode *int) error {
 	// Request evaluation reasons from server
 	q.Set("withReasons", "true")
 	u.RawQuery = q.Encode()
-	c.mu.RUnlock()
+	c.fetchSeq++
+	seq := c.fetchSeq
+	sentETag := ""
+	if useETag {
+		sentETag = c.lastETag
+	}
+	c.mu.Unlock()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -604,11 +726,9 @@ func (c *Client) doFetchRequest(ctx context.Context, statusCode *int) error {
 	req.Header.Set("X-SDK-Name", "rollgate-go")
 	req.Header.Set("X-SDK-Version", "1.1.0")
 
-	c.mu.RLock()
-	if c.lastETag != "" {
-		req.Header.Set("If-None-Match", c.lastETag)
+	if sentETag != "" {
+		req.Header.Set("If-None-Match", sentETag)
 	}
-	c.mu.RUnlock()
 
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -618,21 +738,32 @@ func (c *Client) doFetchRequest(ctx context.Context, statusCode *int) error {
 
 	*statusCode = resp.StatusCode
 
-	// Handle 304 Not Modified
+	// Handle 304 Not Modified: the server state is the one sentETag names.
 	if resp.StatusCode == http.StatusNotModified {
+		c.mu.Lock()
+		refetch := false
+		switch {
+		case seq <= c.appliedSeq:
+			// A fetch started later was applied: nothing to confirm.
+		case c.lastETag == sentETag:
+			// The flags held are the confirmed state: older answers must lose.
+			c.appliedSeq = seq
+		default:
+			// An older answer was applied after this request left: the flags
+			// held are not sentETag's state, and a 304 carries no body.
+			c.lastETag = ""
+			refetch = true
+		}
+		c.mu.Unlock()
+		if refetch {
+			return c.doFetch(ctx, statusCode, false)
+		}
 		return nil
 	}
 
 	// Handle errors
 	if resp.StatusCode != http.StatusOK {
 		return c.handleErrorResponse(resp)
-	}
-
-	// Store ETag
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		c.mu.Lock()
-		c.lastETag = etag
-		c.mu.Unlock()
 	}
 
 	// Parse response
@@ -646,15 +777,21 @@ func (c *Client) doFetchRequest(ctx context.Context, statusCode *int) error {
 		return NewNetworkError("failed to parse response", err)
 	}
 
-	// Update flags and reasons
+	// Update flags, reasons, ETag and cache together, unless a fetch started
+	// later was already applied (this answer is older than what we hold).
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if seq <= c.appliedSeq {
+		return nil
+	}
+	c.appliedSeq = seq
+	if etag := resp.Header.Get("ETag"); etag != "" {
+		c.lastETag = etag
+	}
 	c.flags = flagsResp.Flags
 	if flagsResp.Reasons != nil {
 		c.flagReasons = flagsResp.Reasons
 	}
-	c.mu.Unlock()
-
-	// Update cache
 	if c.config.Cache.Enabled {
 		c.cache.Set(flagsResp.Flags)
 	}
@@ -706,7 +843,12 @@ func (c *Client) useCachedFallback() {
 	cached := c.cache.Get()
 	if cached.Found {
 		c.mu.Lock()
-		c.flags = cached.Flags
+		// Once a fetch has been applied, the flags held are the newest answer
+		// and the cache holds at most the same: replacing them could only
+		// roll back to an older answer whose ETag no longer matches.
+		if c.appliedSeq == 0 {
+			c.flags = cached.Flags
+		}
 		c.mu.Unlock()
 		c.metrics.RecordCacheHit(cached.Stale)
 	} else {
@@ -723,6 +865,9 @@ func (c *Client) startPolling() {
 		case <-c.stopPolling:
 			return
 		case <-ticker.C:
+			if c.streamConnected() {
+				continue
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), c.config.Timeout)
 			if err := c.Refresh(ctx); err != nil {
 				if c.config.Logger != nil {

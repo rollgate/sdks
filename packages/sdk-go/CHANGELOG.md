@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.4 (2026-12-21)
+
+- Fix: with `EnableStreaming`, flag changes made in the dashboard never reached the client. The SDK now refetches the flags when the server announces a change (`flag-changed`) and on every stream (re)connect, so values are evaluated exactly as in polling mode.
+- Fix: the stream no longer uses the context passed to `Init`: an `Init` context with a deadline used to end the stream when it expired. `Close` now stops the stream.
+- Fix: while the stream is down (refused, cut, reconnecting) the client falls back to polling at `RefreshInterval`. Polling pauses again once the stream is back.
+- Fix: a stream that stays silent for 75 s (the server sends a keepalive every 30 s) is dropped and reopened, instead of looking connected forever.
+- Fix: a refetch that fails after a change is retried with backoff (1 s up to 30 s).
+- Fix: a slow response that started before a newer one can no longer overwrite the newer values, a `304 Not Modified` is no longer taken as confirming values the client no longer holds, and the cache fallback after a failed fetch no longer replaces values fetched since.
+- Fix: stream lines larger than 64 KiB (projects with many flags or rules) no longer break the stream.
+- Fix: `Close` is safe to call more than once. With `EnableStreaming`, `Init` after `Close` returns `ErrClientClosed` instead of opening a stream nothing could stop, and a second `Init` no longer opens a second stream.
+- New: `SSEClient.OnRefresh` callback; `ErrClientClosed`.
+
 ## 1.2.3 (2026-03-17)
 
 - Fix: restore V1 flag format compatibility for production API alignment (incorrect: see the note below)

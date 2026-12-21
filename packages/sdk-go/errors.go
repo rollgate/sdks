@@ -76,6 +76,7 @@ type CircuitOpenError struct {
 var (
 	ErrNotInitialized = errors.New("rollgate client not initialized")
 	ErrInvalidAPIKey  = errors.New("invalid or missing API key")
+	ErrClientClosed   = errors.New("rollgate client is closed")
 	ErrCircuitOpen    = &CircuitOpenError{
 		RollgateError: RollgateError{
 			Message:   "circuit breaker is open",
