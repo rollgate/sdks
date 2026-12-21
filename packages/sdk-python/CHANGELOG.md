@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.4 (2026-12-21)
+
+- Fix: with `enable_streaming=True`, a flag change made in the dashboard switched the flag off on the client (`flag-changed` emptied the flags) and then `is_enabled` returned the rule object sent by the server instead of a bool. The SDK now ignores the payload of stream events and refetches the flags when the server announces a change (`flag-changed`) and on every stream (re)connect, so values are evaluated exactly as in polling mode.
+- Fix: the stream no longer drops every few seconds. It used the request timeout (`timeout_ms`, 5 s) for reading too, while the server sends a keepalive every 30 s. Reading now times out after 75 s of silence, after which the stream is reopened.
+- Fix: with streaming on, the client polls at `refresh_interval_ms` while the stream is down (refused, for example over the plan's connection limit, cut or reconnecting), and pauses polling while the stream is connected. A refused stream is retried with a growing backoff (1 s up to 30 s) instead of every second.
+- Fix: a refetch that fails after a change is retried with backoff (1 s up to 30 s).
+- Fix: a slow response that started before a newer one can no longer overwrite the newer values, and a `304 Not Modified` is no longer taken as confirming values the client no longer holds.
+
 ## 1.2.3 (2026-03-17)
 
 - Fix: restore V1 flag format compatibility for production API alignment (incorrect: see the note below)
