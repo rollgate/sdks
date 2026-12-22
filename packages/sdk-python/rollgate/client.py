@@ -44,6 +44,33 @@ from rollgate.reasons import (
 
 logger = logging.getLogger("rollgate")
 
+SSE_IDLE_TIMEOUT_S = 75.0
+"""The API sends a keepalive every 30 s: a stream silent for longer is dead and is reopened."""
+
+STREAM_RETRY_MAX_S = 30.0
+"""Upper bound of the backoff between stream reconnects and between failed refreshes."""
+
+# Stream events that mean "the flags changed, fetch them again". Their payload is
+# not used: init is evaluated only for the user_id given when the stream opened,
+# flag-changed carries only the key, rules-full the rules for server-side evaluation.
+_REFRESH_EVENTS = ("init", "flag-changed")
+
+
+def _is_running(task: Optional[asyncio.Task]) -> bool:
+    return task is not None and not task.done()
+
+
+@dataclass
+class _FetchResult:
+    """One answer of /api/v1/sdk/flags, not yet applied."""
+
+    seq: int
+    not_modified: bool
+    sent_etag: Optional[str]
+    etag: Optional[str] = None
+    flags: Optional[Dict[str, bool]] = None
+    reasons: Optional[Dict[str, EvaluationReason]] = None
+
 
 @dataclass
 class UserContext:
@@ -120,6 +147,13 @@ class RollgateClient:
         self._last_etag: Optional[str] = None
         self._poll_task: Optional[asyncio.Task] = None
         self._sse_task: Optional[asyncio.Task] = None
+        self._refresh_task: Optional[asyncio.Task] = None
+        self._refresh_wanted: Optional[asyncio.Event] = None
+        self._stream_connected = False
+        # Every request takes a number when sent; an answer to an earlier request than the
+        # last applied one is dropped.
+        self._fetch_seq = 0
+        self._applied_seq = 0
         self._closing = False
 
         # Use provided HTTP client or create one
@@ -228,10 +262,17 @@ class RollgateClient:
         await self._fetch_flags()
         self._initialized = True
 
-        # Start background refresh
+        # Start background refresh. With streaming, polling stays on as the fallback
+        # for when the stream is down or refused (e.g. over the plan's SSE limit).
+        # A second init() starts only what is not running: never a second stream or poller.
         if self._config.enable_streaming:
-            self._sse_task = asyncio.create_task(self._start_streaming())
-        elif self._config.refresh_interval_ms > 0:
+            if self._refresh_wanted is None:
+                self._refresh_wanted = asyncio.Event()
+            if not _is_running(self._refresh_task):
+                self._refresh_task = asyncio.create_task(self._run_stream_refresher())
+            if not _is_running(self._sse_task):
+                self._sse_task = asyncio.create_task(self._start_streaming())
+        if self._config.refresh_interval_ms > 0 and not _is_running(self._poll_task):
             self._poll_task = asyncio.create_task(self._start_polling())
 
         self._event_collector.start()
@@ -244,6 +285,8 @@ class RollgateClient:
             await asyncio.sleep(self._config.refresh_interval_ms / 1000)
             if self._closing:
                 break
+            if self._stream_connected:
+                continue
             try:
                 await self._fetch_flags()
             except Exception as e:
@@ -261,7 +304,9 @@ class RollgateClient:
         }
 
         backoff = 1.0  # Start at 1 second (matches Go SDK)
-        max_backoff = 30.0
+        # The request timeout bounds connecting; reading is bounded by the idle
+        # timeout, since the server only writes a keepalive every 30 s.
+        timeout = httpx.Timeout(self._config.timeout_ms / 1000, read=SSE_IDLE_TIMEOUT_S)
 
         while not self._closing:
             try:
@@ -271,84 +316,124 @@ class RollgateClient:
                     url,
                     params=params,
                     headers=headers,
+                    timeout=timeout,
                 ) as event_source:
-                    # Reset backoff on successful connection
-                    backoff = 1.0
                     async for event in event_source.aiter_sse():
                         if self._closing:
                             break
-                        if event.data:
-                            try:
-                                import json
-
-                                data = json.loads(event.data)
-                                new_flags = data.get("flags", {})
-                                self._update_flags(new_flags)
-                            except Exception as e:
-                                logger.warning(f"Failed to parse SSE message: {e}")
+                        if not self._stream_connected:
+                            # First event: the server accepted the stream.
+                            self._stream_connected = True
+                            backoff = 1.0
+                        if event.event in _REFRESH_EVENTS:
+                            self._request_refresh()
+                self._stream_connected = False
+                if not self._closing:
+                    await asyncio.sleep(1.0)  # server closed the stream cleanly
             except Exception as e:
+                self._stream_connected = False
                 if not self._closing:
                     logger.warning(f"SSE connection error, reconnecting in {backoff}s: {e}")
                     await asyncio.sleep(backoff)
-                    # Exponential backoff with cap
-                    backoff = min(backoff * 2, max_backoff)
+                    backoff = min(backoff * 2, STREAM_RETRY_MAX_S)
 
-    async def _fetch_flags(self) -> None:
-        """Fetch all flags from the API."""
+    def _request_refresh(self) -> None:
+        """Ask the refresher for a fetch; requests made while one is pending coalesce."""
+        if self._refresh_wanted is not None:
+            self._refresh_wanted.set()
+
+    async def _run_stream_refresher(self) -> None:
+        """Fetch flags when the stream says they changed; retry a failed fetch with backoff."""
+        assert self._refresh_wanted is not None
+        backoff = 1.0
+        while not self._closing:
+            await self._refresh_wanted.wait()
+            self._refresh_wanted.clear()
+            if self._closing:
+                break
+            if await self._fetch_flags():
+                backoff = 1.0
+                continue
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, STREAM_RETRY_MAX_S)
+            self._refresh_wanted.set()
+
+    async def _fetch_flags(self) -> bool:
+        """Fetch all flags from the API. Returns False if the fetch failed."""
         url = f"{self._config.base_url}/api/v1/sdk/flags"
-        params = {"withReasons": "true"}
-        if self._user_context:
-            params["user_id"] = self._user_context.id
 
         # Check if circuit breaker allows the request
         if not self._circuit_breaker.is_allowing_requests():
             logger.warning("Circuit breaker is open, using cached flags")
             self._use_cached_fallback()
-            return
+            return False
 
         try:
             # Execute through circuit breaker with retry
             result = await self._circuit_breaker.execute(
-                lambda: self._do_fetch_flags(url, params)
+                lambda: self._do_fetch_flags(url)
             )
-
-            if result is None:
-                # 304 Not Modified
-                return
-
-            # Update cache and flags
-            self._cache.set("flags", result)
-            self._update_flags(result)
-
         except CircuitOpenError:
             logger.warning("Circuit breaker is open")
             self._use_cached_fallback()
+            return False
         except Exception as e:
             classified = classify_error(e)
             logger.error(f"Error fetching flags: {classified.message}")
             self._emit("error", classified)
             self._use_cached_fallback()
+            return False
 
-    async def _do_fetch_flags(self, url: str, params: Dict) -> Optional[Dict[str, bool]]:
+        seq = result.seq
+        if result.not_modified:
+            if seq <= self._applied_seq:
+                return True  # a newer answer was applied meanwhile
+            if self._last_etag == result.sent_etag:
+                self._applied_seq = seq  # confirms the state the client holds
+                return True
+            # An older answer landed while this one was in flight: the 304 confirms
+            # a state the client no longer holds, so ask again with the ETag it holds.
+            return await self._fetch_flags()
+
+        if seq <= self._applied_seq:
+            return True  # older than what is applied: drop it
+        self._applied_seq = seq
+        self._last_etag = result.etag
+        if result.reasons is not None:
+            self._flag_reasons = result.reasons
+        flags = result.flags or {}
+        self._cache.set("flags", flags)
+        self._update_flags(flags)
+        return True
+
+    async def _do_fetch_flags(self, url: str) -> _FetchResult:
         """Execute the actual fetch with retry."""
         result = await fetch_with_retry(
-            lambda: self._single_fetch(url, params),
+            lambda: self._single_fetch(url),
             self._config.retry,
         )
 
-        if not result.success:
+        if not result.success or result.data is None:
             raise result.error or Exception("Fetch failed")
 
         return result.data
 
-    async def _single_fetch(self, url: str, params: Dict) -> Optional[Dict[str, bool]]:
-        """Single fetch attempt."""
+    async def _single_fetch(self, url: str) -> _FetchResult:
+        """Single fetch attempt. Reads client state but does not change it."""
         headers = {
             "Authorization": f"Bearer {self._config.api_key}",
             "Content-Type": "application/json",
         }
-        if self._last_etag:
-            headers["If-None-Match"] = self._last_etag
+        # User, ETag and number are read when sent: a retry that goes out later counts as
+        # newer, so it must also ask for the user and the state the client holds by then.
+        params = {"withReasons": "true"}
+        if self._user_context:
+            params["user_id"] = self._user_context.id
+        sent_etag = self._last_etag
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        if sent_etag:
+            headers["If-None-Match"] = sent_etag
 
         response = await self._http_client.get(
             url, params=params, headers=headers,
@@ -357,7 +442,7 @@ class RollgateClient:
 
         # Handle 304 Not Modified
         if response.status_code == 304:
-            return None
+            return _FetchResult(seq=seq, not_modified=True, sent_etag=sent_etag)
 
         # Handle errors
         if response.status_code == 401 or response.status_code == 403:
@@ -386,15 +471,10 @@ class RollgateClient:
                 status_code=response.status_code,
             )
 
-        # Store ETag for conditional requests
-        etag = response.headers.get("ETag")
-        if etag:
-            self._last_etag = etag
-
         data = response.json()
-        # Store reasons if present
+        reasons: Optional[Dict[str, EvaluationReason]] = None
         if "reasons" in data:
-            self._flag_reasons = {
+            reasons = {
                 k: EvaluationReason(
                     kind=EvaluationReasonKind(v.get("kind", "UNKNOWN")),
                     rule_id=v.get("ruleId"),
@@ -404,7 +484,14 @@ class RollgateClient:
                 )
                 for k, v in data["reasons"].items()
             }
-        return data.get("flags", {})
+        return _FetchResult(
+            seq=seq,
+            not_modified=False,
+            sent_etag=sent_etag,
+            etag=response.headers.get("ETag"),
+            flags=data.get("flags", {}),
+            reasons=reasons,
+        )
 
     def _update_flags(self, new_flags: Dict[str, bool]) -> None:
         """Update flags and emit change events."""
@@ -575,12 +662,14 @@ class RollgateClient:
             except asyncio.CancelledError:
                 pass
 
-        if self._sse_task:
-            self._sse_task.cancel()
-            try:
-                await self._sse_task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._sse_task, self._refresh_task):
+            if task:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._stream_connected = False
 
         # Close HTTP client only if we own it
         if self._owns_http_client and self._http_client:
