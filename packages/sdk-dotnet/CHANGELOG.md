@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.4 (2026-12-22)
+
+- Fix: with `EnableStreaming = true` the client ignored the server's change events, so a flag changed after startup was not seen until the stream reconnected. It now rereads the flags when the stream starts (`init`) and on every `flag-changed` event, and retries (1 s up to 30 s) if that request fails.
+- Changed: with streaming on, polling (`RefreshInterval`) and the periodic sending of events and telemetry now run too; before, streaming turned them off. Set `RefreshInterval = TimeSpan.Zero` to rely on the stream alone.
+- Fix: an older answer that arrives late no longer overwrites a newer one, and a truncated answer no longer hides a change behind a `304`.
+- Fix: a stream that goes silent for 75 s is reopened, and a server that closes the stream at once is no longer reconnected to in a tight loop.
+- Fix: calling `InitializeAsync` twice no longer leaves a second polling loop running after `Dispose`.
+- Security: the API key travels in the `Authorization` header of the stream request instead of the URL.
+- Added: `SSEClient.OnChange`.
+
 ## 1.2.3 (2026-03-17)
 
 - Fix: restore V1 flag format compatibility for production API alignment (incorrect: see the note below)

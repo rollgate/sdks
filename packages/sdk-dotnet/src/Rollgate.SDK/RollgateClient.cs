@@ -19,13 +19,23 @@ public class RollgateClient : IDisposable
     private readonly SDKMetrics _metrics;
     private readonly EventCollector _eventCollector;
     private readonly TelemetryCollector _telemetryCollector;
+    private static readonly TimeSpan StreamRetryInitial = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan StreamRetryMax = TimeSpan.FromSeconds(30);
+
     private readonly object _lock = new();
+    private readonly SemaphoreSlim _streamSignal = new(0, 1);
+    private readonly CancellationTokenSource _streamCts = new();
 
     private Dictionary<string, bool> _flags = new();
     private Dictionary<string, EvaluationReason> _flagReasons = new();
     private UserContext? _user;
     private string? _lastETag;
+    // Requests are numbered when sent: an answer older than the applied one is dropped.
+    private long _fetchSeq;
+    private long _appliedSeq;
     private bool _ready;
+    private bool _started;
+    private bool _disposed;
     private CancellationTokenSource? _pollingCts;
     private SSEClient? _sseClient;
     private bool _streaming;
@@ -85,18 +95,15 @@ public class RollgateClient : IDisposable
     {
         if (_config.Cache.Enabled)
         {
-            var cached = _cache.Get();
-            if (cached.Found)
+            lock (_lock)
             {
-                lock (_lock) { _flags = cached.Flags!; }
-                _cache.RecordHit(cached.Stale);
+                var cached = _cache.Get();
+                if (cached.Found)
+                {
+                    _flags = cached.Flags!;
+                    _cache.RecordHit(cached.Stale);
+                }
             }
-        }
-
-        if (_config.EnableStreaming)
-        {
-            await InitializeWithSSEAsync(ct);
-            return;
         }
 
         try
@@ -108,48 +115,71 @@ public class RollgateClient : IDisposable
             if (!_cache.HasAny()) throw;
         }
 
-        lock (_lock) { _ready = true; }
-
-        _eventCollector.Start();
-        _telemetryCollector.Start();
-
-        if (_config.RefreshInterval > TimeSpan.Zero)
-            StartPolling();
-    }
-
-    private async Task InitializeWithSSEAsync(CancellationToken ct)
-    {
-        try { await RefreshAsync(ct); }
-        catch { if (!_cache.HasAny()) throw; }
-
         lock (_lock)
         {
+            if (_disposed) return;
             _ready = true;
-            _streaming = true;
+            if (_started) return;
+            _started = true;
+
+            _eventCollector.Start();
+            _telemetryCollector.Start();
+
+            // Polling runs next to the stream: the server does not announce every change.
+            if (_config.RefreshInterval > TimeSpan.Zero)
+                StartPolling();
+            if (_config.EnableStreaming)
+                StartStreaming();
         }
+    }
 
+    internal Task? StreamRefresher { get; private set; }
+
+    private void StartStreaming()
+    {
+        _streaming = true;
         _sseClient = new SSEClient(_config);
-        _sseClient.OnFlags(flags =>
-        {
-            lock (_lock)
-            {
-                if (flags.Count == 1)
-                {
-                    foreach (var kv in flags) _flags[kv.Key] = kv.Value;
-                }
-                else
-                {
-                    _flags = flags;
-                    if (_config.Cache.Enabled) _cache.Set(flags);
-                }
-            }
-        });
-        _sseClient.OnError(_ => { });
-        _sseClient.OnConnect(() => { });
+        _sseClient.OnChange(RequestStreamRefresh);
+        StreamRefresher = Task.Run(() => RunStreamRefresherAsync(_streamCts.Token));
+        _sseClient.Connect(_user);
+    }
 
-        UserContext? user;
-        lock (_lock) { user = _user; }
-        _sseClient.Connect(user);
+    // Called only by the stream reader. A signal arriving during a refresh stays pending.
+    private void RequestStreamRefresh()
+    {
+        if (_streamSignal.CurrentCount == 0) _streamSignal.Release();
+    }
+
+    private async Task RunStreamRefresherAsync(CancellationToken ct)
+    {
+        var retry = StreamRetryInitial;
+        var wait = Timeout.InfiniteTimeSpan;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                var signalled = await _streamSignal.WaitAsync(wait, ct);
+                // Neither RefreshAsync, whose dedup could return a fetch older than the change,
+                // nor the circuit breaker, which would also stop polling and IdentifyAsync.
+                if (await TryFetchAsync(ct))
+                {
+                    retry = StreamRetryInitial;
+                    wait = Timeout.InfiniteTimeSpan;
+                    continue;
+                }
+                // only failed retries lengthen the wait, not new signals
+                if (!signalled) retry = retry * 2 < StreamRetryMax ? retry * 2 : StreamRetryMax;
+                wait = retry;
+            }
+            // Any exception: Dispose also closes the HttpClient under a request in flight
+            catch (Exception) when (ct.IsCancellationRequested) { return; }
+        }
+    }
+
+    private async Task<bool> TryFetchAsync(CancellationToken ct)
+    {
+        try { return await DoFetchRequest(ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return false; }
     }
 
     public bool IsEnabled(string flagKey, bool defaultValue = false)
@@ -268,10 +298,12 @@ public class RollgateClient : IDisposable
 
     public void Dispose()
     {
+        lock (_lock) { _disposed = true; }
+        _streamCts.Cancel();
+        _sseClient?.Dispose();
+        _pollingCts?.Cancel();
         _eventCollector.Dispose();
         _telemetryCollector.Dispose();
-        _pollingCts?.Cancel();
-        _sseClient?.Dispose();
         _httpClient.Dispose();
         _dedup.Clear();
     }
@@ -306,14 +338,17 @@ public class RollgateClient : IDisposable
         _metrics.RecordRequest(sw.ElapsedMilliseconds, true, ErrorCategory.None);
     }
 
-    private async Task DoFetchRequest(CancellationToken ct)
+    /// <summary>Returns false if the server answered without flags.</summary>
+    private async Task<bool> DoFetchRequest(CancellationToken ct)
     {
         var url = $"{_config.BaseUrl}/api/v1/sdk/flags?withReasons=true";
 
         string? userId;
         string? etag;
+        long seq;
         lock (_lock)
         {
+            seq = ++_fetchSeq;
             userId = _user?.Id;
             etag = _lastETag;
         }
@@ -321,7 +356,7 @@ public class RollgateClient : IDisposable
         if (!string.IsNullOrEmpty(userId))
             url += $"&user_id={Uri.EscapeDataString(userId)}";
 
-        var request = new HttpRequestMessage(HttpMethod.Get, url);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.ApiKey);
         request.Headers.Add("X-SDK-Name", "rollgate-dotnet");
         request.Headers.Add("X-SDK-Version", "1.1.0");
@@ -345,17 +380,25 @@ public class RollgateClient : IDisposable
             throw RollgateException.NetworkError("request failed", ex);
         }
 
-        if (response.StatusCode == System.Net.HttpStatusCode.NotModified)
-            return;
+        using var _ = response;
 
-        if (!response.IsSuccessStatusCode)
+        if (response.StatusCode == System.Net.HttpStatusCode.NotModified)
         {
-            HandleErrorResponse(response);
-            return;
+            lock (_lock)
+            {
+                if (seq <= _appliedSeq) return true; // a newer answer is already applied
+                if (etag == _lastETag)
+                {
+                    _appliedSeq = seq;
+                    return true;
+                }
+            }
+            // An older answer landed meanwhile: this 304 confirms a state no longer held
+            return await DoFetchRequest(ct);
         }
 
-        if (response.Headers.ETag != null)
-            lock (_lock) { _lastETag = response.Headers.ETag.Tag; }
+        if (!response.IsSuccessStatusCode)
+            HandleErrorResponse(response);
 
         var body = await response.Content.ReadAsStringAsync(ct);
         var json = JsonSerializer.Deserialize<JsonElement>(body);
@@ -392,15 +435,20 @@ public class RollgateClient : IDisposable
                 }
             }
 
+            // All together: an ETag stored without its flags would hide the change behind a 304
             lock (_lock)
             {
+                if (seq <= _appliedSeq) return true;
+                _appliedSeq = seq;
                 _flags = flags;
                 if (reasons.Count > 0) _flagReasons = reasons;
+                _lastETag = response.Headers.ETag?.Tag;
+                if (_config.Cache.Enabled) _cache.Set(flags);
             }
-
-            if (_config.Cache.Enabled)
-                _cache.Set(flags);
+            return true;
         }
+
+        return false;
     }
 
     private void HandleErrorResponse(HttpResponseMessage response)
@@ -456,15 +504,19 @@ public class RollgateClient : IDisposable
     private void UseCachedFallback()
     {
         if (!_config.Cache.Enabled) return;
-        var cached = _cache.Get();
-        if (cached.Found)
+        // One lock for both: newer flags applied in between would be overwritten
+        lock (_lock)
         {
-            lock (_lock) { _flags = cached.Flags!; }
-            _cache.RecordHit(cached.Stale);
-        }
-        else
-        {
-            _cache.RecordMiss();
+            var cached = _cache.Get();
+            if (cached.Found)
+            {
+                _flags = cached.Flags!;
+                _cache.RecordHit(cached.Stale);
+            }
+            else
+            {
+                _cache.RecordMiss();
+            }
         }
     }
 
