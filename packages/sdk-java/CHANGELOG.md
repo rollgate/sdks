@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.4 (2026-12-22)
+
+- Fix: `setEnableStreaming(true)` now opens the stream. Up to 1.2.3 the option was accepted and ignored, and flags only followed the polling interval. When the server announces a change the SDK reads the flags again from the API. Polling keeps running next to the stream, so unless `setRefreshInterval` is zero it also covers a stream that is down or refused.
+- Fix: a flags response cut short no longer hides a change. Its ETag was kept even though its flags were never applied, so the next request got a 304.
+- Fix: when flags requests overlap, an answer to an older request can no longer overwrite a newer one.
+- Fix: `SSEClient` drops a connection that has been silent for 75 seconds, waits before reconnecting when the server ends the stream, and sends the API key in the `Authorization` header instead of the URL.
+
 ## 1.2.3 (2026-03-17)
 
 - Fix: restore V1 flag format compatibility for production API alignment (incorrect: see the note below)

@@ -7,6 +7,7 @@ import okhttp3.*;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.*;
@@ -22,6 +23,11 @@ public class SSEClient implements AutoCloseable {
     private static final String SDK_NAME = "rollgate-java";
     private static final String SDK_VERSION = "1.1.0";
 
+    // The server sends a keepalive every 30 s: two missed in a row mean the connection is dead.
+    private static final Duration IDLE_TIMEOUT = Duration.ofSeconds(75);
+    private static final long INITIAL_BACKOFF_MS = 1000;
+    private static final long MAX_BACKOFF_MS = 30000;
+
     private final Config config;
     private final OkHttpClient httpClient;
     private final ObjectMapper objectMapper;
@@ -33,18 +39,24 @@ public class SSEClient implements AutoCloseable {
 
     private volatile UserContext user;
     private volatile Call currentCall;
+    private volatile long backoffMs = INITIAL_BACKOFF_MS;
 
     private Consumer<Map<String, Boolean>> onFlags;
+    private Runnable onChange;
     private Consumer<Throwable> onError;
     private Runnable onConnect;
     private Runnable onDisconnect;
 
     public SSEClient(Config config) {
+        this(config, IDLE_TIMEOUT);
+    }
+
+    SSEClient(Config config, Duration idleTimeout) {
         this.config = config;
         this.objectMapper = new ObjectMapper();
 
         this.httpClient = new OkHttpClient.Builder()
-            .readTimeout(0, TimeUnit.MILLISECONDS) // No timeout for SSE
+            .readTimeout(idleTimeout)
             .build();
 
         this.executor = Executors.newSingleThreadExecutor(r -> {
@@ -59,6 +71,14 @@ public class SSEClient implements AutoCloseable {
      */
     public void onFlags(Consumer<Map<String, Boolean>> callback) {
         this.onFlags = callback;
+    }
+
+    /**
+     * Set callback for "flags may have changed" signals: a new connection or a change on the server.
+     * The signal carries no values: read them from the flags endpoint.
+     */
+    public void onChange(Runnable callback) {
+        this.onChange = callback;
     }
 
     /**
@@ -115,61 +135,55 @@ public class SSEClient implements AutoCloseable {
     @Override
     public void close() {
         running.set(false);
-        if (currentCall != null) {
-            currentCall.cancel();
+        Call call = currentCall;
+        if (call != null) {
+            call.cancel();
         }
-        executor.shutdown();
+        // Interrupts the wait between two attempts
+        executor.shutdownNow();
         try {
-            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                // Force shutdown if tasks don't terminate in time
-                executor.shutdownNow();
-            }
+            executor.awaitTermination(5, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
-            executor.shutdownNow();
             Thread.currentThread().interrupt();
         }
+        httpClient.connectionPool().evictAll();
     }
 
     private void connectLoop() {
-        long backoffMs = 1000;
-        long maxBackoffMs = 30000;
-
         while (running.get()) {
+            Exception error = null;
             try {
                 doConnect();
-                backoffMs = 1000; // Reset backoff on successful connection
             } catch (Exception e) {
-                connected.set(false);
-                reconnectCount.incrementAndGet();
+                error = e;
+            }
+            connected.set(false);
+            reconnectCount.incrementAndGet();
+            if (error != null && onError != null) {
+                onError.accept(error);
+            }
+            if (onDisconnect != null) {
+                onDisconnect.run();
+            }
 
-                if (onError != null) {
-                    onError.accept(e);
-                }
-                if (onDisconnect != null) {
-                    onDisconnect.run();
-                }
+            if (!running.get()) {
+                break;
+            }
 
-                if (!running.get()) {
-                    break;
-                }
-
-                // Wait before reconnecting
-                try {
-                    Thread.sleep(backoffMs);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-
-                // Exponential backoff
-                backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
+            // Wait before reconnecting, also when the server ended the stream cleanly
+            long waitMs = backoffMs;
+            backoffMs = Math.min(waitMs * 2, MAX_BACKOFF_MS);
+            try {
+                Thread.sleep(waitMs);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
             }
         }
     }
 
     private void doConnect() throws IOException {
         HttpUrl.Builder urlBuilder = HttpUrl.parse(config.getSseUrl() + "/api/v1/sdk/stream").newBuilder();
-        urlBuilder.addQueryParameter("token", config.getApiKey());
 
         UserContext currentUser = this.user;
         if (currentUser != null && currentUser.getId() != null) {
@@ -178,6 +192,7 @@ public class SSEClient implements AutoCloseable {
 
         Request request = new Request.Builder()
             .url(urlBuilder.build())
+            .addHeader("Authorization", "Bearer " + config.getApiKey())
             .addHeader("Accept", "text/event-stream")
             .addHeader("Cache-Control", "no-cache")
             .addHeader("Connection", "keep-alive")
@@ -185,8 +200,12 @@ public class SSEClient implements AutoCloseable {
             .addHeader("X-SDK-Version", SDK_VERSION)
             .build();
 
-        currentCall = httpClient.newCall(request);
-        try (Response response = currentCall.execute()) {
+        Call call = httpClient.newCall(request);
+        currentCall = call;
+        if (!running.get()) {
+            return; // close() ran before it could see this call
+        }
+        try (Response response = call.execute()) {
             if (!response.isSuccessful()) {
                 throw new IOException("Unexpected status code: " + response.code());
             }
@@ -242,11 +261,21 @@ public class SSEClient implements AutoCloseable {
     }
 
     private void handleEvent(SSEEvent event) {
-        if (onFlags == null) {
+        // Only an event proves that the stream works: a 200 alone does not
+        backoffMs = INITIAL_BACKOFF_MS;
+
+        if (event.event == null) {
             return;
         }
 
         try {
+            if (onChange != null && (event.event.equals("init") || event.event.equals("flag-changed"))) {
+                onChange.run();
+            }
+            if (onFlags == null) {
+                return;
+            }
+
             switch (event.event) {
                 case "init":
                 case "flags":
@@ -273,7 +302,7 @@ public class SSEClient implements AutoCloseable {
                     break;
 
                 case "flag-changed":
-                    // Signal to refresh - handled by caller
+                    // Signal to refresh - see onChange
                     break;
             }
         } catch (Exception e) {
