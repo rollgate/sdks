@@ -8,6 +8,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -19,6 +20,8 @@ public class RollgateClient implements AutoCloseable {
 
     private static final String SDK_NAME = "rollgate-java";
     private static final String SDK_VERSION = "1.1.0";
+    private static final long REFRESH_RETRY_INITIAL_MS = 1000;
+    private static final long REFRESH_RETRY_MAX_MS = 30000;
 
     private final Config config;
     private final OkHttpClient httpClient;
@@ -39,6 +42,19 @@ public class RollgateClient implements AutoCloseable {
     private final AtomicBoolean ready = new AtomicBoolean(false);
     private final ScheduledExecutorService scheduler;
     private ScheduledFuture<?> pollingTask;
+
+    // Flags requests are numbered when sent: an older answer never overwrites a newer one.
+    // Both guarded by lock, like user and lastETag.
+    private long fetchSeq = 0;
+    private long appliedSeq = 0;
+
+    // Streaming
+    private SSEClient sseClient; // guarded by this
+    private boolean closed = false; // guarded by this
+    private final AtomicBoolean streamRefreshPending = new AtomicBoolean(false);
+    // Scheduler thread only
+    private long streamRefreshRetryMs = REFRESH_RETRY_INITIAL_MS;
+    private ScheduledFuture<?> streamRefreshRetry;
 
     // Request deduplication
     private final ConcurrentHashMap<String, CompletableFuture<Void>> inflightRequests = new ConcurrentHashMap<>();
@@ -69,11 +85,14 @@ public class RollgateClient implements AutoCloseable {
             60000, 1000, this.httpClient
         );
 
-        this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "rollgate-poller");
             t.setDaemon(true);
             return t;
         });
+        // close() must not wait for a retry scheduled for later
+        executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        this.scheduler = executor;
     }
 
     /**
@@ -81,16 +100,7 @@ public class RollgateClient implements AutoCloseable {
      */
     public void initialize() throws RollgateException {
         // Try cache first
-        if (config.getCache().isEnabled()) {
-            cache.get().ifPresent(result -> {
-                lock.writeLock().lock();
-                try {
-                    flags = new HashMap<>(result.getFlags());
-                } finally {
-                    lock.writeLock().unlock();
-                }
-            });
-        }
+        useCachedFallback();
 
         // Fetch fresh flags
         try {
@@ -111,6 +121,11 @@ public class RollgateClient implements AutoCloseable {
         // Start polling
         if (config.getRefreshInterval().toMillis() > 0) {
             startPolling();
+        }
+
+        // Polling stays on: it covers the changes the stream does not announce
+        if (config.isEnableStreaming()) {
+            startStreaming();
         }
     }
 
@@ -297,6 +312,13 @@ public class RollgateClient implements AutoCloseable {
 
     @Override
     public void close() {
+        synchronized (this) {
+            closed = true;
+            if (sseClient != null) {
+                sseClient.close();
+            }
+        }
+
         telemetryCollector.stop();
         eventCollector.close();
 
@@ -338,10 +360,7 @@ public class RollgateClient implements AutoCloseable {
 
         try {
             circuitBreaker.execute(() -> {
-                Retry.RetryResult<Void> result = retry.execute(() -> {
-                    doFetchRequest();
-                    return null;
-                });
+                Retry.RetryResult<Boolean> result = retry.execute(this::doFetchRequest);
 
                 if (!result.isSuccess()) {
                     throw new RuntimeException(result.getError());
@@ -357,16 +376,23 @@ public class RollgateClient implements AutoCloseable {
         }
     }
 
-    private void doFetchRequest() throws IOException, RollgateException {
+    /**
+     * @return false if the server answered without flags
+     */
+    private boolean doFetchRequest() throws IOException, RollgateException {
         HttpUrl.Builder urlBuilder = HttpUrl.parse(config.getBaseUrl() + "/api/v1/sdk/flags").newBuilder();
 
-        lock.readLock().lock();
+        long seq;
+        String sentETag;
+        lock.writeLock().lock();
         try {
+            seq = ++fetchSeq;
+            sentETag = lastETag;
             if (user != null && user.getId() != null) {
                 urlBuilder.addQueryParameter("user_id", user.getId());
             }
         } finally {
-            lock.readLock().unlock();
+            lock.writeLock().unlock();
         }
         // Request evaluation reasons from server
         urlBuilder.addQueryParameter("withReasons", "true");
@@ -378,66 +404,95 @@ public class RollgateClient implements AutoCloseable {
             .addHeader("X-SDK-Name", SDK_NAME)
             .addHeader("X-SDK-Version", SDK_VERSION);
 
-        if (lastETag != null) {
-            requestBuilder.addHeader("If-None-Match", lastETag);
+        if (sentETag != null) {
+            requestBuilder.addHeader("If-None-Match", sentETag);
         }
 
         try (Response response = httpClient.newCall(requestBuilder.build()).execute()) {
             if (response.code() == 304) {
-                // Not modified
-                return;
-            }
-
-            if (!response.isSuccessful()) {
-                handleErrorResponse(response);
-                return;
-            }
-
-            String etag = response.header("ETag");
-            if (etag != null) {
-                lastETag = etag;
-            }
-
-            ResponseBody body = response.body();
-            if (body != null) {
-                JsonNode json = objectMapper.readTree(body.string());
-                JsonNode flagsNode = json.get("flags");
-
-                if (flagsNode != null && flagsNode.isObject()) {
-                    Map<String, Boolean> newFlags = new HashMap<>();
-                    flagsNode.fields().forEachRemaining(entry -> {
-                        newFlags.put(entry.getKey(), entry.getValue().asBoolean());
-                    });
-
-                    // Parse reasons if present
-                    Map<String, EvaluationReason> newReasons = new HashMap<>();
-                    JsonNode reasonsNode = json.get("reasons");
-                    if (reasonsNode != null && reasonsNode.isObject()) {
-                        reasonsNode.fields().forEachRemaining(entry -> {
-                            JsonNode r = entry.getValue();
-                            String kind = r.has("kind") ? r.get("kind").asText() : "UNKNOWN";
-                            String ruleId = r.has("ruleId") ? r.get("ruleId").asText() : null;
-                            Integer ruleIndex = r.has("ruleIndex") ? r.get("ruleIndex").asInt() : null;
-                            Boolean inRollout = r.has("inRollout") ? r.get("inRollout").asBoolean() : null;
-                            String errorKind = r.has("errorKind") ? r.get("errorKind").asText() : null;
-                            newReasons.put(entry.getKey(), EvaluationReason.fromStrings(kind, ruleId, ruleIndex, inRollout, errorKind));
-                        });
-                    }
-
-                    lock.writeLock().lock();
-                    try {
-                        flags = newFlags;
-                        flagReasons = newReasons;
-                    } finally {
-                        lock.writeLock().unlock();
-                    }
-
-                    if (config.getCache().isEnabled()) {
-                        cache.set(newFlags);
-                    }
+                if (confirmFlags(seq, sentETag)) {
+                    return true;
                 }
+                // fall through to the new request below, once this response is closed
+            } else {
+                if (!response.isSuccessful()) {
+                    handleErrorResponse(response);
+                }
+                return readFlags(response, seq);
             }
         }
+
+        // The 304 was about flags that another answer has replaced meanwhile: ask again
+        return doFetchRequest();
+    }
+
+    /**
+     * Handle a 304: the flags identified by sentETag were current when request seq was sent.
+     *
+     * @return false if those are no longer the flags held here
+     */
+    private boolean confirmFlags(long seq, String sentETag) {
+        lock.writeLock().lock();
+        try {
+            if (seq <= appliedSeq) {
+                return true;
+            }
+            if (!Objects.equals(sentETag, lastETag)) {
+                return false;
+            }
+            appliedSeq = seq;
+            return true;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private boolean readFlags(Response response, long seq) throws IOException {
+        ResponseBody body = response.body();
+        if (body != null) {
+            JsonNode json = objectMapper.readTree(body.string());
+            JsonNode flagsNode = json.get("flags");
+
+            if (flagsNode != null && flagsNode.isObject()) {
+                Map<String, Boolean> newFlags = new HashMap<>();
+                flagsNode.fields().forEachRemaining(entry -> {
+                    newFlags.put(entry.getKey(), entry.getValue().asBoolean());
+                });
+
+                // Parse reasons if present
+                Map<String, EvaluationReason> newReasons = new HashMap<>();
+                JsonNode reasonsNode = json.get("reasons");
+                if (reasonsNode != null && reasonsNode.isObject()) {
+                    reasonsNode.fields().forEachRemaining(entry -> {
+                        JsonNode r = entry.getValue();
+                        String kind = r.has("kind") ? r.get("kind").asText() : "UNKNOWN";
+                        String ruleId = r.has("ruleId") ? r.get("ruleId").asText() : null;
+                        Integer ruleIndex = r.has("ruleIndex") ? r.get("ruleIndex").asInt() : null;
+                        Boolean inRollout = r.has("inRollout") ? r.get("inRollout").asBoolean() : null;
+                        String errorKind = r.has("errorKind") ? r.get("errorKind").asText() : null;
+                        newReasons.put(entry.getKey(), EvaluationReason.fromStrings(kind, ruleId, ruleIndex, inRollout, errorKind));
+                    });
+                }
+
+                lock.writeLock().lock();
+                try {
+                    if (seq > appliedSeq) {
+                        appliedSeq = seq;
+                        flags = newFlags;
+                        flagReasons = newReasons;
+                        // Only with its flags: an answer cut short must not earn a 304 next time
+                        lastETag = response.header("ETag");
+                        if (config.getCache().isEnabled()) {
+                            cache.set(newFlags);
+                        }
+                    }
+                } finally {
+                    lock.writeLock().unlock();
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     private void handleErrorResponse(Response response) throws RollgateException {
@@ -461,14 +516,60 @@ public class RollgateClient implements AutoCloseable {
             return;
         }
 
-        cache.get().ifPresent(result -> {
-            lock.writeLock().lock();
-            try {
-                flags = new HashMap<>(result.getFlags());
-            } finally {
-                lock.writeLock().unlock();
+        // The cache is read under the same lock it is written: it always holds the last flags applied
+        lock.writeLock().lock();
+        try {
+            cache.get().ifPresent(result -> flags = new HashMap<>(result.getFlags()));
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private synchronized void startStreaming() {
+        if (closed) {
+            return;
+        }
+        if (sseClient == null) {
+            sseClient = new SSEClient(config);
+            sseClient.onChange(this::requestStreamRefresh);
+        }
+        sseClient.connect();
+    }
+
+    private void requestStreamRefresh() {
+        if (streamRefreshPending.compareAndSet(false, true)) {
+            scheduler.execute(() -> streamRefresh(false));
+        }
+    }
+
+    private void streamRefresh(boolean isRetry) {
+        // Cleared before the request: a change that arrives meanwhile asks for another one
+        streamRefreshPending.set(false);
+        if (streamRefreshRetry != null) {
+            streamRefreshRetry.cancel(false);
+            streamRefreshRetry = null;
+        }
+
+        boolean refreshed;
+        try {
+            // Not refresh(): it may join a request sent before the change.
+            // Not through the circuit breaker: the retry delay below already spares the server, and a few
+            // signals during an outage would open it for polling and identify() too.
+            refreshed = doFetchRequest();
+        } catch (Exception e) {
+            refreshed = false;
+        }
+
+        if (refreshed) {
+            streamRefreshRetryMs = REFRESH_RETRY_INITIAL_MS;
+        } else {
+            // Only failed retries lengthen the delay: signals may come in bursts
+            if (isRetry) {
+                streamRefreshRetryMs = Math.min(streamRefreshRetryMs * 2, REFRESH_RETRY_MAX_MS);
             }
-        });
+            streamRefreshRetry = scheduler.schedule(
+                () -> streamRefresh(true), streamRefreshRetryMs, TimeUnit.MILLISECONDS);
+        }
     }
 
     private void startPolling() {
