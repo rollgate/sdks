@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading.Channels;
 
 namespace Rollgate.SDK.Tests;
 
@@ -43,7 +44,7 @@ internal sealed class FakeApi : IDisposable
     public ConcurrentQueue<Request> FlagRequests { get; } = new();
     public ConcurrentQueue<(Request Request, DateTime At)> StreamRequests { get; } = new();
     public ConcurrentQueue<string> OtherRequests { get; } = new();
-    public BlockingCollection<FakeStream> Streams { get; } = new();
+    private readonly Channel<FakeStream> _streams = Channel.CreateUnbounded<FakeStream>();
 
     /// <summary>Answers GET /sdk/flags; the second argument is the 1-based number of the request.</summary>
     public Func<Request, int, Task<Answer>> OnFlags { get; set; } = (_, _) => Task.FromResult(Flags(true));
@@ -65,8 +66,9 @@ internal sealed class FakeApi : IDisposable
     public static Answer Flags(bool f, string? etag = null) =>
         new(200, $"{{\"flags\":{{\"f\":{(f ? "true" : "false")},\"other\":true}}}}", etag);
 
-    public FakeStream NextStream(int timeoutMs = 5000) =>
-        Streams.TryTake(out var s, timeoutMs) ? s : throw new TimeoutException("the client did not open a stream");
+    // Awaited, never blocking: a blocked pool thread per test starves a machine with few cores
+    public Task<FakeStream> NextStreamAsync() =>
+        _streams.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
     public void Dispose()
     {
@@ -109,7 +111,7 @@ internal sealed class FakeApi : IDisposable
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"));
             var stream = new FakeStream(net);
             _ = stream.WatchAsync();
-            Streams.Add(stream);
+            _streams.Writer.TryWrite(stream);
             await OnStream(stream, n);
             return;
         }

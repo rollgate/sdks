@@ -16,8 +16,8 @@ public class SseClientTests
         var errors = new ConcurrentQueue<Exception>();
         sse.OnError(errors.Enqueue);
         sse.Connect(null);
-        var first = api.NextStream();
-        api.NextStream();
+        var first = await api.NextStreamAsync();
+        await api.NextStreamAsync();
         await first.Closed.WaitAsync(TimeSpan.FromSeconds(2));
         Assert.IsType<TimeoutException>(errors.First());
     }
@@ -37,7 +37,7 @@ public class SseClientTests
         using var api = new FakeApi();
         using var sse = new SSEClient(Config(api), TimeSpan.FromMilliseconds(600));
         sse.Connect(null);
-        var stream = api.NextStream();
+        var stream = await api.NextStreamAsync();
         for (var i = 0; i < 10; i++)
         {
             await stream.SendAsync(": keepalive\n\n");
@@ -53,7 +53,7 @@ public class SseClientTests
         using var api = new FakeApi();
         using var sse = new SSEClient(Config(api));
         sse.Connect(null);
-        var stream = api.NextStream();
+        var stream = await api.NextStreamAsync();
         await Wait.UntilAsync(() => sse.IsConnected, "connected");
         stream.End();
         await Wait.UntilAsync(() => !sse.IsConnected, "disconnected", 900);

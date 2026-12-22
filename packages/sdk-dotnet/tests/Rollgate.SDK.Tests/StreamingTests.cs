@@ -20,7 +20,7 @@ public abstract class StreamingTestBase
     {
         var client = new RollgateClient(config ?? Config(api));
         await client.InitializeAsync();
-        var stream = api.NextStream();
+        var stream = await api.NextStreamAsync();
         // the fetch asked by init: from here on every request has a cause in the test
         await Wait.UntilAsync(() => api.FlagRequests.Count >= 2, "the fetch after init");
         await Task.Delay(100);
@@ -170,7 +170,7 @@ public class StreamingUpdateTests : StreamingTestBase
         using var client = new RollgateClient(config);
         await client.IdentifyAsync(new UserContext { Id = "u1" });
         await client.InitializeAsync();
-        sse.NextStream();
+        await sse.NextStreamAsync();
         Assert.Empty(api.StreamRequests);
         Assert.Contains("user_id=u1", sse.StreamRequests.First().Request.Target);
     }
@@ -270,7 +270,7 @@ public class StreamingFailureTests : StreamingTestBase
         using var c = client;
         Volatile.Write(ref value, false);
         stream.End();
-        api.NextStream();
+        await api.NextStreamAsync();
         await Wait.UntilAsync(() => !client.IsEnabled("f"), "value read after reconnecting");
     }
 }
@@ -534,7 +534,7 @@ public class StreamingDisposeTests : StreamingTestBase
         await Assert.ThrowsAsync<RollgateException>(() => client.InitializeAsync());
         Assert.False(client.IsReady);
         await client.InitializeAsync();
-        api.NextStream();
+        await api.NextStreamAsync();
         Assert.True(client.IsEnabled("f"));
     }
 
