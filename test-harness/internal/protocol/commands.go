@@ -26,7 +26,8 @@ type Config struct {
 	BaseURL         string `json:"baseUrl"`
 	RefreshInterval int    `json:"refreshInterval,omitempty"` // ms, 0 to disable
 	EnableStreaming bool   `json:"enableStreaming,omitempty"`
-	Timeout         int    `json:"timeout,omitempty"` // ms
+	Timeout         int    `json:"timeout,omitempty"`        // ms
+	NoErrorHandler  bool   `json:"noErrorHandler,omitempty"` // behave like an app that handles no SDK error event
 }
 
 // UserContext represents a user for targeting.

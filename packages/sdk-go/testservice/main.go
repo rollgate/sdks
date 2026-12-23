@@ -264,6 +264,11 @@ func handleInit(cmd Command) Response {
 		// Note: We'll pass the user context during identify after init
 	}
 
+	// Kept also when Initialize fails: the tests then ask the SDK for the defaults.
+	clientMu.Lock()
+	client = c
+	clientMu.Unlock()
+
 	// Initialize
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -288,10 +293,6 @@ func handleInit(cmd Command) Response {
 			return Response{Error: "IdentifyError", Message: err.Error()}
 		}
 	}
-
-	clientMu.Lock()
-	client = c
-	clientMu.Unlock()
 
 	return Response{Success: boolPtr(true)}
 }
