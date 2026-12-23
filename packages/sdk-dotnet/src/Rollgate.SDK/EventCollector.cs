@@ -125,7 +125,8 @@ public class EventCollector : IDisposable
         {
             using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             requestCts.CancelAfter(TimeSpan.FromSeconds(10));
-            var response = await _httpClient.SendAsync(request, requestCts.Token);
+            // Dispose blocks on this: resuming on a captured UI context would deadlock
+            var response = await _httpClient.SendAsync(request, requestCts.Token).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {

@@ -120,7 +120,7 @@ await client.ResetAsync();
 | `Track(options)`                | Track a conversion event          |
 | `FlushEventsAsync(ct)`          | Flush buffered events             |
 | `IsReady`                       | Check if client is initialized    |
-| `Dispose()`                     | Stop polling and cleanup          |
+| `Dispose()`                     | Stop, after sending pending data  |
 
 ### Evaluation Reasons
 
