@@ -541,11 +541,17 @@ async def test_failed_stream_refetches_do_not_open_the_circuit(api):
     try:
         await wait_streams(api, 1)
         await asyncio.sleep(0.3)
-        api.fail_flags = 2
+        api.fail_flags = 100
         await api.set_enabled(False)
-        await wait_for(client, False, within=6.0)
-        assert api.fail_flags == 0
+        deadline = time.monotonic() + 4.0
+        while api.fail_flags > 98 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert api.fail_flags == 98
+        # Checked while the server still fails: a success would close the circuit
+        await asyncio.sleep(0.1)
         assert client.circuit_state == CircuitState.CLOSED
+        api.fail_flags = 0
+        await wait_for(client, False, within=4.0)
     finally:
         await client.close()
 
@@ -625,5 +631,21 @@ async def test_refresh_still_uses_the_circuit(api):
         before = api.flag_requests
         await client.refresh()
         assert api.flag_requests == before
+    finally:
+        await client.close()
+
+
+async def test_stream_success_closes_a_half_open_circuit(api):
+    """Half-open, a single failure would open the circuit again."""
+    client = RollgateClient(breaker_config(api.url))
+    await client.init()
+    try:
+        await wait_streams(api, 1)
+        await asyncio.sleep(0.3)
+        client._circuit_breaker._transition_to(CircuitState.HALF_OPEN)
+        await api.set_enabled(False)
+        await wait_for(client, False)
+        await asyncio.sleep(0.1)
+        assert client.circuit_state == CircuitState.CLOSED
     finally:
         await client.close()

@@ -666,12 +666,13 @@ func TestStreamingFailedRefetchesDoNotOpenTheCircuit(t *testing.T) {
 	if n := failed.Load(); n < 4 {
 		t.Fatalf("failed requests: got %d, want 4 (2 refetches)", n)
 	}
-	failing.Store(false)
-
-	waitFor(t, c, false, 4*time.Second)
+	// Checked while the server still fails: a success would close the circuit.
+	time.Sleep(100 * time.Millisecond)
 	if state := c.GetCircuitState(); state != CircuitStateClosed {
 		t.Fatalf("circuit is %s after failed stream refetches, want closed", state)
 	}
+	failing.Store(false)
+	waitFor(t, c, false, 4*time.Second)
 }
 
 // A circuit opened by other requests must not hide a change the server announces.
@@ -761,5 +762,25 @@ func TestRefreshStillUsesTheCircuit(t *testing.T) {
 	}
 	if n := requests.Load(); n != before {
 		t.Fatalf("Refresh with the circuit open sent %d requests", n-before)
+	}
+}
+
+// Half-open, a single failure would open the circuit again: the stream closes it too.
+func TestStreamingSuccessClosesAHalfOpenCircuit(t *testing.T) {
+	s := &streamServer{enabled: true}
+	hs := startServer(t, s.handler())
+	c := newBreakerClient(t, hs.URL)
+	defer c.Close()
+	waitStreams(t, s, 1)
+	time.Sleep(200 * time.Millisecond)
+
+	c.circuitBreaker.mu.Lock()
+	c.circuitBreaker.transitionTo(CircuitStateHalfOpen)
+	c.circuitBreaker.mu.Unlock()
+	s.setEnabled(false)
+	waitFor(t, c, false, 3*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	if state := c.GetCircuitState(); state != CircuitStateClosed {
+		t.Fatalf("circuit is %s after a successful stream refetch, want closed", state)
 	}
 }
