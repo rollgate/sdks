@@ -23,64 +23,21 @@ import uvicorn
 # Add parent directory to path to import rollgate
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import httpx
-
 from rollgate import RollgateClient, RollgateConfig, UserContext
 from rollgate.events import TrackEventOptions
 
 client: Optional[RollgateClient] = None
-current_base_url: Optional[str] = None
-current_api_key: Optional[str] = None
-shared_http_client: Optional[httpx.AsyncClient] = None
-# Shared httpx client for SDK instances - avoids TCP connection overhead per test
-shared_sdk_http_client: Optional[httpx.AsyncClient] = None
 
-
-async def notify_mock_identify(user: UserContext, api_key: str) -> None:
-    """Notify mock server about user context for remote evaluation."""
-    global shared_http_client
-    if not current_base_url:
-        return
-
-    try:
-        if shared_http_client is None:
-            shared_http_client = httpx.AsyncClient(timeout=5.0)
-        await shared_http_client.post(
-            f"{current_base_url}/api/v1/sdk/identify",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-            json={"user": {"id": user.id, "email": user.email, "attributes": user.attributes}},
-        )
-    except Exception:
-        # Ignore errors - mock might not support identify
-        pass
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Create shared SDK HTTP client at startup for connection reuse across tests
-    global shared_sdk_http_client
-    shared_sdk_http_client = httpx.AsyncClient(
-        timeout=10.0,
-        limits=httpx.Limits(
-            max_connections=10,
-            max_keepalive_connections=5,
-            keepalive_expiry=30,
-        ),
-    )
     yield
     # Cleanup on shutdown
-    global client, shared_http_client
+    global client
     if client:
         await client.close()
         client = None
-    if shared_http_client:
-        await shared_http_client.aclose()
-        shared_http_client = None
-    if shared_sdk_http_client:
-        await shared_sdk_http_client.aclose()
-        shared_sdk_http_client = None
+
 
 app = FastAPI(lifespan=lifespan)
 
@@ -135,8 +92,6 @@ async def handle_command(cmd: dict) -> dict:
     command = cmd.get("command")
 
     if command == "init":
-        global current_base_url, current_api_key
-
         config_data = cmd.get("config")
         if not config_data:
             return make_response(error="ValidationError", message="config is required")
@@ -145,10 +100,6 @@ async def handle_command(cmd: dict) -> dict:
         if client:
             await client.close()
             client = None
-
-        # Store for notifyMockIdentify
-        current_base_url = config_data.get("baseUrl", "https://api.rollgate.io")
-        current_api_key = config_data.get("apiKey", "")
 
         try:
             config = RollgateConfig(
@@ -167,10 +118,8 @@ async def handle_command(cmd: dict) -> dict:
                     email=user_data.get("email"),
                     attributes=user_data.get("attributes"),
                 )
-                # Notify mock about user context before init (for remote evaluation)
-                await notify_mock_identify(user, current_api_key)
 
-            client = RollgateClient(config, http_client=shared_sdk_http_client)
+            client = RollgateClient(config)
             await client.init(user)
 
             return make_response(success=True)
@@ -272,9 +221,6 @@ async def handle_command(cmd: dict) -> dict:
                 email=user_data.get("email"),
                 attributes=user_data.get("attributes"),
             )
-            # Notify mock about user context before identify (for remote evaluation)
-            if current_api_key:
-                await notify_mock_identify(user, current_api_key)
             await client.identify(user)
             return make_response(success=True)
         except Exception as e:

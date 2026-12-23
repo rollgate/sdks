@@ -104,8 +104,6 @@ const PORT = parseInt(process.env.PORT || "8003", 10);
 // Store for test harness communication - will be populated after dynamic import
 let contextRef: any = null;
 let rootRef: any = null;
-let currentBaseUrl: string | null = null;
-let currentApiKey: string | null = null;
 
 // React modules - loaded dynamically
 let React: any = null;
@@ -113,27 +111,6 @@ let createRoot: any = null;
 let flushSync: any = null;
 let RollgateProvider: any = null;
 let useRollgate: any = null;
-
-// Helper to notify mock server about user context (for remote evaluation)
-async function notifyMockIdentify(
-  user: UserContext,
-  apiKey: string,
-): Promise<void> {
-  if (!currentBaseUrl) return;
-
-  try {
-    await fetch(`${currentBaseUrl}/api/v1/sdk/identify`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({ user }),
-    });
-  } catch {
-    // Ignore errors - mock might not support identify
-  }
-}
 
 // Component that captures the Rollgate context and exposes it globally
 function ContextCapture() {
@@ -179,16 +156,7 @@ async function handleCommand(cmd: Command): Promise<Response> {
         timeout: cmd.config.timeout ?? 5000,
       };
 
-      // Store for notifyMockIdentify
-      currentBaseUrl = cmd.config.baseUrl;
-      currentApiKey = cmd.config.apiKey;
-
       try {
-        // Notify mock about user context before init (for remote evaluation)
-        if (cmd.user) {
-          await notifyMockIdentify(cmd.user, cmd.config.apiKey);
-        }
-
         const container = dom.window.document.getElementById("root");
         if (!container) {
           return { error: "InitError", message: "Root container not found" };
@@ -320,10 +288,6 @@ async function handleCommand(cmd: Command): Promise<Response> {
       }
 
       try {
-        // Notify mock about user context before identify (for remote evaluation)
-        if (currentApiKey) {
-          await notifyMockIdentify(cmd.user, currentApiKey);
-        }
         await contextRef.identify(cmd.user);
         return { success: true };
       } catch (err) {

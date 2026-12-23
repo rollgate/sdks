@@ -20,29 +20,6 @@ import { RollgateService, type UserContext } from "@rollgate/sdk-angular";
 const PORT = parseInt(process.env.PORT || "8006", 10);
 
 let service: RollgateService | null = null;
-let currentBaseUrl: string | null = null;
-let currentApiKey: string | null = null;
-
-// Helper to notify mock server about user context (for remote evaluation)
-async function notifyMockIdentify(
-  user: UserContext,
-  apiKey: string,
-): Promise<void> {
-  if (!currentBaseUrl) return;
-
-  try {
-    await fetch(`${currentBaseUrl}/api/v1/sdk/identify`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({ user }),
-    });
-  } catch {
-    // Ignore errors - mock might not support identify
-  }
-}
 
 interface Config {
   apiKey: string;
@@ -104,16 +81,7 @@ async function handleCommand(cmd: Command): Promise<Response> {
         service = null;
       }
 
-      // Store for notifyMockIdentify
-      currentBaseUrl = cmd.config.baseUrl;
-      currentApiKey = cmd.config.apiKey;
-
       try {
-        // Notify mock about user context before init (for remote evaluation)
-        if (cmd.user) {
-          await notifyMockIdentify(cmd.user, cmd.config.apiKey);
-        }
-
         // Create service directly (without full Angular DI)
         service = new RollgateService(undefined);
 
@@ -238,10 +206,6 @@ async function handleCommand(cmd: Command): Promise<Response> {
       }
 
       try {
-        // Notify mock about user context before identify (for remote evaluation)
-        if (currentApiKey) {
-          await notifyMockIdentify(cmd.user, currentApiKey);
-        }
         await service.identify(cmd.user);
         return { success: true };
       } catch (err) {
