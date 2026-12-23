@@ -83,7 +83,7 @@ public class TelemetryCollector : IDisposable
     public async Task StopAsync()
     {
         _flushCts?.Cancel();
-        try { await FlushAsync(); }
+        try { await FlushAsync().ConfigureAwait(false); }
         catch { /* best-effort final flush */ }
     }
 
@@ -148,7 +148,8 @@ public class TelemetryCollector : IDisposable
         {
             using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             requestCts.CancelAfter(TimeSpan.FromSeconds(10));
-            var response = await _httpClient.SendAsync(request, requestCts.Token);
+            // Dispose blocks on this: resuming on a captured UI context would deadlock
+            var response = await _httpClient.SendAsync(request, requestCts.Token).ConfigureAwait(false);
 
             if (!response.IsSuccessStatusCode)
             {

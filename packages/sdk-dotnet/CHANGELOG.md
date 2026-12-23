@@ -7,6 +7,7 @@
 - Fix: an older answer that arrives late no longer overwrites a newer one, and a truncated answer no longer hides a change behind a `304`.
 - Fix: a stream that goes silent for 75 s is reopened, and a server that closes the stream at once is no longer reconnected to in a tight loop.
 - Fix: calling `InitializeAsync` twice no longer leaves a second polling loop running after `Dispose`.
+- Fix: `Dispose` no longer hangs when called from the UI thread of a WPF or WinForms app with events or telemetry still to send. It still waits for that last send: up to 10 s each for events and telemetry if the server does not answer.
 - Security: the API key travels in the `Authorization` header of the stream request instead of the URL.
 - Added: `SSEClient.OnChange`.
 
