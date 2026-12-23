@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.4 (2026-12-22)
+## 1.2.4 (2026-12-23)
 
 - Fix: with `EnableStreaming = true` the client ignored the server's change events, so a flag changed after startup was not seen until the stream reconnected. It now rereads the flags when the stream starts (`init`) and on every `flag-changed` event, and retries (1 s up to 30 s) if that request fails.
 - Changed: with streaming on, polling (`RefreshInterval`) and the periodic sending of events and telemetry now run too; before, streaming turned them off. Set `RefreshInterval = TimeSpan.Zero` to rely on the stream alone.
