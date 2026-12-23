@@ -127,6 +127,9 @@ jobs:
   publish-nuget:
     name: Publish .NET SDK to NuGet
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
@@ -139,11 +142,21 @@ jobs:
           cd packages/sdk-dotnet/src/Rollgate.SDK
           dotnet pack -c Release
 
+      # Trusted Publishing: the policy on nuget.org names this repo and this file.
+      # Runs in dry runs too, so a broken policy shows up before a release.
+      - name: NuGet login (OIDC)
+        id: nuget-login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        with:
+          user: rollgate
+
       - name: Publish
         if: ${{ !inputs.dry_run }}
         run: |
           cd packages/sdk-dotnet/src/Rollgate.SDK
-          dotnet nuget push bin/Release/*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+          dotnet nuget push bin/Release/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
 
   # ── Go modules (git tag) ───────────────────────────────────
   publish-go:

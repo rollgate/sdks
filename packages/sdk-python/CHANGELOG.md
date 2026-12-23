@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.5 (2026-12-23)
 
 - Fix: with streaming on, a refetch asked by the stream no longer goes through the circuit breaker. After a server outage an open circuit could keep a change unseen for up to a minute with the default settings, and failed refetches could open the circuit for other requests. These refetches keep their own backoff (1 s up to 30 s); one that succeeds closes an open circuit.
 
