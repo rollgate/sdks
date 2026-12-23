@@ -613,3 +613,174 @@ func TestCacheFallbackDoesNotRollBack(t *testing.T) {
 		t.Fatal("the cache fallback replaced the newer applied value")
 	}
 }
+
+// newBreakerClient has a circuit that opens after 2 failures and stays open
+// for longer than any test.
+func newBreakerClient(t *testing.T, url string) *Client {
+	t.Helper()
+	config := DefaultConfig("test-key")
+	config.BaseURL = url
+	config.EnableStreaming = true
+	config.RefreshInterval = time.Hour
+	config.Timeout = 2 * time.Second
+	config.Retry.MaxRetries = 1 // 0 means the default: 2 requests per refetch
+	config.Retry.BaseDelay = time.Millisecond
+	config.CircuitBreaker.FailureThreshold = 2
+	config.CircuitBreaker.RecoveryTimeout = time.Hour
+	c, err := NewClient(config)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if err := c.Init(context.Background()); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	return c
+}
+
+// Refetches asked by the stream have their own backoff: their failures must
+// not open the circuit, which would then hold back the change and Identify.
+func TestStreamingFailedRefetchesDoNotOpenTheCircuit(t *testing.T) {
+	s := &streamServer{enabled: true}
+	inner := s.handler()
+	var failing atomic.Bool
+	var failed atomic.Int32
+	hs := startServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sdk/flags" && failing.Load() {
+			failed.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	c := newBreakerClient(t, hs.URL)
+	defer c.Close()
+	waitStreams(t, s, 1)
+	time.Sleep(200 * time.Millisecond)
+
+	failing.Store(true)
+	s.setEnabled(false)
+	deadline := time.Now().Add(4 * time.Second)
+	for failed.Load() < 4 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := failed.Load(); n < 4 {
+		t.Fatalf("failed requests: got %d, want 4 (2 refetches)", n)
+	}
+	// Checked while the server still fails: a success would close the circuit.
+	time.Sleep(100 * time.Millisecond)
+	if state := c.GetCircuitState(); state != CircuitStateClosed {
+		t.Fatalf("circuit is %s after failed stream refetches, want closed", state)
+	}
+	failing.Store(false)
+	waitFor(t, c, false, 4*time.Second)
+}
+
+// A circuit opened by other requests must not hide a change the server announces.
+func TestStreamingChangeIsSeenWithTheCircuitOpen(t *testing.T) {
+	s := &streamServer{enabled: true}
+	hs := startServer(t, s.handler())
+	c := newBreakerClient(t, hs.URL)
+	defer c.Close()
+	waitStreams(t, s, 1)
+	time.Sleep(200 * time.Millisecond)
+
+	c.circuitBreaker.ForceOpen()
+	s.setEnabled(false)
+	waitFor(t, c, false, 3*time.Second)
+
+	// The answer proves the server is back: Identify must not be refused.
+	deadline := time.Now().Add(time.Second)
+	for c.GetCircuitState() != CircuitStateClosed && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := c.Identify(context.Background(), &UserContext{ID: "u"}); err != nil {
+		t.Fatalf("Identify after a successful stream refetch: %v", err)
+	}
+}
+
+// With the circuit closed, a stream refetch leaves the failures of other requests counted.
+func TestStreamingSuccessKeepsOtherFailuresCounted(t *testing.T) {
+	s := &streamServer{enabled: true}
+	inner := s.handler()
+	var failing atomic.Bool
+	hs := startServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sdk/flags" && failing.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	c := newBreakerClient(t, hs.URL)
+	defer c.Close()
+	waitStreams(t, s, 1)
+	time.Sleep(200 * time.Millisecond)
+
+	failing.Store(true)
+	_ = c.Refresh(context.Background())
+	failing.Store(false)
+	s.setEnabled(false)
+	waitFor(t, c, false, 3*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	failing.Store(true)
+	_ = c.Refresh(context.Background())
+	if state := c.GetCircuitState(); state != CircuitStateOpen {
+		t.Fatalf("circuit is %s after 2 failed refreshes, want open", state)
+	}
+}
+
+// Refresh, which Identify and polling call, still goes through the circuit breaker.
+func TestRefreshStillUsesTheCircuit(t *testing.T) {
+	var failing atomic.Bool
+	var requests atomic.Int32
+	s := &streamServer{enabled: true}
+	inner := s.handler()
+	hs := startServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sdk/flags" && failing.Load() {
+			requests.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	c := newBreakerClient(t, hs.URL)
+	defer c.Close()
+	waitStreams(t, s, 1)
+	time.Sleep(200 * time.Millisecond)
+
+	failing.Store(true)
+	for i := 0; i < 2; i++ {
+		if err := c.Refresh(context.Background()); err == nil {
+			t.Fatal("Refresh succeeded against a failing server")
+		}
+	}
+	if state := c.GetCircuitState(); state != CircuitStateOpen {
+		t.Fatalf("circuit is %s after 2 failed refreshes, want open", state)
+	}
+	before := requests.Load()
+	if err := c.Refresh(context.Background()); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("Refresh with the circuit open: got %v, want ErrCircuitOpen", err)
+	}
+	if n := requests.Load(); n != before {
+		t.Fatalf("Refresh with the circuit open sent %d requests", n-before)
+	}
+}
+
+// Half-open, a single failure would open the circuit again: the stream closes it too.
+func TestStreamingSuccessClosesAHalfOpenCircuit(t *testing.T) {
+	s := &streamServer{enabled: true}
+	hs := startServer(t, s.handler())
+	c := newBreakerClient(t, hs.URL)
+	defer c.Close()
+	waitStreams(t, s, 1)
+	time.Sleep(200 * time.Millisecond)
+
+	c.circuitBreaker.mu.Lock()
+	c.circuitBreaker.transitionTo(CircuitStateHalfOpen)
+	c.circuitBreaker.mu.Unlock()
+	s.setEnabled(false)
+	waitFor(t, c, false, 3*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	if state := c.GetCircuitState(); state != CircuitStateClosed {
+		t.Fatalf("circuit is %s after a successful stream refetch, want closed", state)
+	}
+}

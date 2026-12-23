@@ -351,28 +351,36 @@ class RollgateClient:
             self._refresh_wanted.clear()
             if self._closing:
                 break
-            if await self._fetch_flags():
+            # Not through the circuit breaker: this loop has its own backoff, and an open
+            # circuit would hide the change while polling is paused.
+            if await self._fetch_flags(use_circuit=False):
+                # The server answers again. With polling paused nothing else would close
+                # the circuit, and identify would still be refused.
+                if self._circuit_breaker.state != CircuitState.CLOSED:
+                    self._circuit_breaker.force_reset()
                 backoff = 1.0
                 continue
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, STREAM_RETRY_MAX_S)
             self._refresh_wanted.set()
 
-    async def _fetch_flags(self) -> bool:
+    async def _fetch_flags(self, use_circuit: bool = True) -> bool:
         """Fetch all flags from the API. Returns False if the fetch failed."""
         url = f"{self._config.base_url}/api/v1/sdk/flags"
 
         # Check if circuit breaker allows the request
-        if not self._circuit_breaker.is_allowing_requests():
+        if use_circuit and not self._circuit_breaker.is_allowing_requests():
             logger.warning("Circuit breaker is open, using cached flags")
             self._use_cached_fallback()
             return False
 
         try:
-            # Execute through circuit breaker with retry
-            result = await self._circuit_breaker.execute(
-                lambda: self._do_fetch_flags(url)
-            )
+            if use_circuit:
+                result = await self._circuit_breaker.execute(
+                    lambda: self._do_fetch_flags(url)
+                )
+            else:
+                result = await self._do_fetch_flags(url)
         except CircuitOpenError:
             logger.warning("Circuit breaker is open")
             self._use_cached_fallback()
@@ -393,7 +401,7 @@ class RollgateClient:
                 return True
             # An older answer landed while this one was in flight: the 304 confirms
             # a state the client no longer holds, so ask again with the ETag it holds.
-            return await self._fetch_flags()
+            return await self._fetch_flags(use_circuit)
 
         if seq <= self._applied_seq:
             return True  # older than what is applied: drop it

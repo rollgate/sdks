@@ -319,10 +319,17 @@ func (c *Client) runStreamRefresher(ctx context.Context) {
 		}
 		rctx, cancel := context.WithTimeout(ctx, c.config.Timeout)
 		// Not Refresh: its dedup would hand back a fetch already in flight,
-		// started before the change this signal announces.
-		err := c.fetchFlags(rctx)
+		// started before the change this signal announces. Not the circuit
+		// breaker either: this loop has its own backoff, and an open circuit
+		// would hide the change while polling is paused.
+		err := c.fetchWithRetry(rctx, func(fn func() error) error { return fn() })
 		cancel()
 		if err == nil {
+			// The server answers again. With polling paused nothing else would
+			// close the circuit, and Identify would still be refused.
+			if c.circuitBreaker.GetState() != CircuitStateClosed {
+				c.circuitBreaker.ForceReset()
+			}
 			retry = time.Second
 			continue
 		}
@@ -656,12 +663,17 @@ func (c *Client) fetchFlags(ctx context.Context) error {
 		c.useCachedFallback()
 		return ErrCircuitOpen
 	}
+	return c.fetchWithRetry(ctx, c.circuitBreaker.Execute)
+}
 
+// fetchWithRetry fetches the flags and records the outcome; run executes the
+// attempts, through the circuit breaker or not.
+func (c *Client) fetchWithRetry(ctx context.Context, run func(func() error) error) error {
 	startTime := time.Now()
 	var statusCode int
 	var errCategory ErrorCategory
 
-	err := c.circuitBreaker.Execute(func() error {
+	err := run(func() error {
 		result := c.retryer.Do(ctx, func() error {
 			return c.doFetchRequest(ctx, &statusCode)
 		})

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix: with streaming on, a refetch asked by the stream no longer goes through the circuit breaker. After a server outage an open circuit could keep a change unseen for up to a minute with the default settings, and failed refetches could open the circuit for other requests. These refetches keep their own backoff (1 s up to 30 s); one that succeeds closes an open circuit.
+
 ## 1.2.4 (2026-12-21)
 
 - Fix: with `EnableStreaming`, flag changes made in the dashboard never reached the client. The SDK now refetches the flags when the server announces a change (`flag-changed`) and on every stream (re)connect, so values are evaluated exactly as in polling mode.
