@@ -224,13 +224,13 @@ Typical latencies:
 
 ### Test Harness Architecture
 
-All SDKs are validated against a shared contract test suite written in Go. This ensures consistent behavior across all implementations.
+The server SDKs are validated by a shared contract test suite written in Go, against a real Rollgate API. See [test-harness](../test-harness/README.md).
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                          TEST HARNESS (Go)                               │
 │   - Orchestratore test                                                  │
-│   - Mock Rollgate API (flags, SSE)                                      │
+│   - Proxy dei guasti davanti a un'API vera                              │
 │   - Test cases parametrizzati                                           │
 └────────────────────┬────────────────────────────────────────────────────┘
                      │ HTTP
@@ -311,11 +311,7 @@ Gli SDK browser-based non possono essere testati in Node.js per limitazioni tecn
 ### Running Contract Tests
 
 ```bash
-# Tutti gli SDK Node-based
-cd test-harness/cmd && go run . -services node,go,vue,svelte,python,java
-
-# Solo browser SDK (richiede browser)
-cd test-harness/cmd && go run . -services react,angular
+CONTRACT_API_URL=http://localhost:4000 test-harness/run-live.sh
 ```
 
 ## See Also

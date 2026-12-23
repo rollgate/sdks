@@ -16,29 +16,6 @@ import { RollgateClient, RollgateConfig } from "@rollgate/sdk-node";
 const PORT = parseInt(process.env.PORT || "8001", 10);
 
 let client: RollgateClient | null = null;
-let currentBaseUrl: string | null = null;
-let currentApiKey: string | null = null;
-
-// Helper to notify mock server about user context (for remote evaluation)
-async function notifyMockIdentify(
-  user: UserContext,
-  apiKey: string,
-): Promise<void> {
-  if (!currentBaseUrl) return;
-
-  try {
-    await fetch(`${currentBaseUrl}/api/v1/sdk/identify`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({ user }),
-    });
-  } catch {
-    // Ignore errors - mock might not support identify
-  }
-}
 
 interface UserContext {
   id: string;
@@ -143,18 +120,11 @@ async function handleCommand(cmd: Command): Promise<Response> {
       };
 
       try {
-        currentBaseUrl = cmd.config.baseUrl;
-        currentApiKey = cmd.config.apiKey;
         client = new RollgateClient(config);
         // Without a listener one failed poll ends the process (EventEmitter "error").
         // That defect is tested on its own, with noErrorHandler.
         if (!cmd.config.noErrorHandler) {
           client.on("error", () => {});
-        }
-
-        // Notify mock about user context before init (for remote evaluation)
-        if (cmd.user) {
-          await notifyMockIdentify(cmd.user, cmd.config.apiKey);
         }
 
         await client.init(cmd.user || undefined);
@@ -193,10 +163,6 @@ async function handleCommand(cmd: Command): Promise<Response> {
       }
 
       try {
-        // Notify mock about user context before identify (for remote evaluation)
-        if (currentApiKey) {
-          await notifyMockIdentify(cmd.user, currentApiKey);
-        }
         await client.identify(cmd.user);
         return { success: true };
       } catch (err) {
