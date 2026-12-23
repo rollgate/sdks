@@ -87,6 +87,8 @@ async Task<object> HandleInit(JsonElement body)
             config.EnableStreaming = es.GetBoolean();
 
         var c = new RollgateClient(config);
+        // Kept also when InitializeAsync fails: the tests then ask the SDK for the defaults.
+        lock (clientLock) { client = c; }
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await c.InitializeAsync(cts.Token);
@@ -98,7 +100,6 @@ async Task<object> HandleInit(JsonElement body)
                 await c.IdentifyAsync(user, cts.Token);
         }
 
-        lock (clientLock) { client = c; }
         return new { success = true };
     }
     catch (Exception ex)

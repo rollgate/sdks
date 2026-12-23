@@ -52,6 +52,7 @@ interface Config {
   refreshInterval?: number;
   enableStreaming?: boolean;
   timeout?: number;
+  noErrorHandler?: boolean;
 }
 
 interface Command {
@@ -110,7 +111,23 @@ function sendJSON(res: ServerResponse, data: Response, status = 200): void {
   res.end(JSON.stringify(data));
 }
 
+// What would have ended an application: reported by the next command, so that
+// the service stays up for the other tests.
+let uncaught: Error | null = null;
+process.on("uncaughtException", (err) => {
+  uncaught = err;
+});
+
 async function handleCommand(cmd: Command): Promise<Response> {
+  if (uncaught) {
+    const { message } = uncaught;
+    uncaught = null;
+    if (cmd.command === "close") {
+      await client?.close().catch(() => {});
+      client = null;
+    }
+    return { error: "UncaughtException", message };
+  }
   switch (cmd.command) {
     case "init": {
       if (!cmd.config) {
@@ -129,6 +146,11 @@ async function handleCommand(cmd: Command): Promise<Response> {
         currentBaseUrl = cmd.config.baseUrl;
         currentApiKey = cmd.config.apiKey;
         client = new RollgateClient(config);
+        // Without a listener one failed poll ends the process (EventEmitter "error").
+        // That defect is tested on its own, with noErrorHandler.
+        if (!cmd.config.noErrorHandler) {
+          client.on("error", () => {});
+        }
 
         // Notify mock about user context before init (for remote evaluation)
         if (cmd.user) {

@@ -19,7 +19,8 @@
         <dependency>
             <groupId>io.rollgate</groupId>
             <artifactId>rollgate-sdk</artifactId>
-            <version>1.1.0</version>
+            <!-- No default: a fixed number here kept the tests on 1.1.0 for months. -->
+            <version>${rollgate.sdk.version}</version>
         </dependency>
         <dependency>
             <groupId>com.google.code.gson</groupId>

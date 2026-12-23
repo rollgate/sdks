@@ -2,6 +2,22 @@
 
 Cross-SDK contract testing framework inspired by [LaunchDarkly's sdk-test-harness](https://github.com/launchdarkly/sdk-test-harness).
 
+## Against the real API
+
+`internal/live` tests the server SDKs against a real Rollgate API, with a proxy that only
+injects faults (5xx, dropped, truncated and slow answers, cut streams). The expected values
+are what the same API answers to a plain HTTP request.
+
+```bash
+CONTRACT_API_URL=http://localhost:4000 test-harness/run-live.sh           # all
+CONTRACT_API_URL=http://localhost:4000 test-harness/run-live.sh sdk-go    # one
+```
+
+What the SDKs get wrong today is listed in `internal/live/known_test.go`. Those tests must
+fail: when one passes, its entry has to be removed.
+
+The rest of this page describes the older suite, which runs against a mock.
+
 ## Architecture
 
 ```
