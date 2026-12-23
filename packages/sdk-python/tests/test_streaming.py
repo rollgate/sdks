@@ -16,6 +16,8 @@ import pytest
 
 import rollgate.client as client_module
 from rollgate import RollgateClient, RollgateConfig, UserContext
+from rollgate.circuit_breaker import CircuitBreakerConfig, CircuitState
+from rollgate.client import _FetchResult
 from rollgate.retry import RetryConfig
 
 
@@ -522,5 +524,106 @@ async def test_init_restarts_a_stopped_stream(api):
         await wait_streams(api, 2)
         await api.set_enabled(False)
         await wait_for(client, False)
+    finally:
+        await client.close()
+
+
+def breaker_config(url: str) -> RollgateConfig:
+    """A circuit that opens after 2 failures and stays open for longer than any test."""
+    config = streaming_config(url)
+    config.circuit_breaker = CircuitBreakerConfig(failure_threshold=2, recovery_timeout_ms=3_600_000)
+    return config
+
+
+async def test_failed_stream_refetches_do_not_open_the_circuit(api):
+    client = RollgateClient(breaker_config(api.url))
+    await client.init()
+    try:
+        await wait_streams(api, 1)
+        await asyncio.sleep(0.3)
+        api.fail_flags = 2
+        await api.set_enabled(False)
+        await wait_for(client, False, within=6.0)
+        assert api.fail_flags == 0
+        assert client.circuit_state == CircuitState.CLOSED
+    finally:
+        await client.close()
+
+
+async def test_change_is_seen_with_the_circuit_open(api):
+    client = RollgateClient(breaker_config(api.url))
+    await client.init()
+    try:
+        await wait_streams(api, 1)
+        await asyncio.sleep(0.3)
+        client._circuit_breaker.force_open()
+        await api.set_enabled(False)
+        await wait_for(client, False)
+        # The answer proves the server is back: identify must not be refused
+        await asyncio.sleep(0.1)
+        assert client.circuit_state == CircuitState.CLOSED
+        before = api.flag_requests
+        await client.identify(UserContext(id="u"))
+        assert api.flag_requests == before + 1
+    finally:
+        await client.close()
+
+
+async def test_stream_success_keeps_other_failures_counted(api):
+    client = RollgateClient(breaker_config(api.url))
+    await client.init()
+    try:
+        await wait_streams(api, 1)
+        await asyncio.sleep(0.3)
+        api.fail_flags = 1
+        await client.refresh()
+        await api.set_enabled(False)
+        await wait_for(client, False)
+        await asyncio.sleep(0.1)
+        api.fail_flags = 1
+        await client.refresh()
+        assert client.circuit_state == CircuitState.OPEN
+    finally:
+        await client.close()
+
+
+async def test_not_modified_refetch_from_the_stream_ignores_the_open_circuit(api):
+    """The second request after a 304 for a state no longer held is a stream refetch too."""
+    client = RollgateClient(breaker_config(api.url))
+    await client.init()
+    try:
+        await wait_streams(api, 1)
+        await asyncio.sleep(0.3)
+        client._circuit_breaker.force_open()
+        real, answers = client._single_fetch, []
+
+        async def stale_304_first(url):
+            answers.append(url)
+            if len(answers) == 1:
+                client._fetch_seq += 1
+                return _FetchResult(seq=client._fetch_seq, not_modified=True, sent_etag="gone")
+            return await real(url)
+
+        client._single_fetch = stale_304_first
+        await api.set_enabled(False)
+        # Below the 1 s backoff: a refused second request would only be retried after it
+        await wait_for(client, False, within=0.8)
+    finally:
+        await client.close()
+
+
+async def test_refresh_still_uses_the_circuit(api):
+    client = RollgateClient(breaker_config(api.url))
+    await client.init()
+    try:
+        await wait_streams(api, 1)
+        await asyncio.sleep(0.3)
+        api.fail_flags = 10
+        await client.refresh()
+        await client.refresh()
+        assert client.circuit_state == CircuitState.OPEN
+        before = api.flag_requests
+        await client.refresh()
+        assert api.flag_requests == before
     finally:
         await client.close()
