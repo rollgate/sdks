@@ -1,26 +1,44 @@
+using System.Net.Http.Headers;
 using System.Text.Json;
 
 namespace Rollgate.SDK;
 
 public class SSEClient : IDisposable
 {
+    // The server sends a keepalive every 30 s: two missed in a row mean the connection is dead.
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(75);
+    private static readonly TimeSpan InitialBackoff = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MaxBackoff = TimeSpan.FromSeconds(30);
+
     private readonly RollgateConfig _config;
     private readonly HttpClient _httpClient;
+    private readonly TimeSpan _idleTimeout;
     private CancellationTokenSource? _cts;
-    private bool _connected;
-    private int _reconnects;
+    private volatile bool _connected;
+    private TimeSpan _backoff = InitialBackoff; // touched only by the connect loop
 
     private Action<Dictionary<string, bool>>? _onFlags;
+    private Action? _onChange;
     private Action<Exception>? _onError;
     private Action? _onConnect;
 
-    public SSEClient(RollgateConfig config)
+    public SSEClient(RollgateConfig config) : this(config, IdleTimeout) { }
+
+    internal SSEClient(RollgateConfig config, TimeSpan idleTimeout)
     {
         _config = config;
+        _idleTimeout = idleTimeout;
         _httpClient = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     public void OnFlags(Action<Dictionary<string, bool>> fn) => _onFlags = fn;
+
+    /// <summary>
+    /// Called when flags may have changed: on a new connection or a change on the server.
+    /// The signal carries no values: read them from the flags endpoint.
+    /// </summary>
+    public void OnChange(Action fn) => _onChange = fn;
+
     public void OnError(Action<Exception> fn) => _onError = fn;
     public void OnConnect(Action fn) => _onConnect = fn;
     public bool IsConnected => _connected;
@@ -28,7 +46,8 @@ public class SSEClient : IDisposable
     public void Connect(UserContext? user)
     {
         _cts = new CancellationTokenSource();
-        _ = ConnectLoopAsync(user, _cts.Token);
+        var ct = _cts.Token;
+        _ = Task.Run(() => ConnectLoopAsync(user, ct));
     }
 
     public void Dispose()
@@ -39,42 +58,53 @@ public class SSEClient : IDisposable
 
     private async Task ConnectLoopAsync(UserContext? user, CancellationToken ct)
     {
-        var backoff = TimeSpan.FromSeconds(1);
-        var maxBackoff = TimeSpan.FromSeconds(30);
-
         while (!ct.IsCancellationRequested)
         {
-            try
-            {
-                await ConnectOnceAsync(user, ct);
-                backoff = TimeSpan.FromSeconds(1);
-            }
-            catch (OperationCanceledException) { return; }
-            catch (Exception ex)
-            {
-                _connected = false;
-                _reconnects++;
-                _onError?.Invoke(ex);
-                try { await Task.Delay(backoff, ct); } catch { return; }
-                backoff = TimeSpan.FromMilliseconds(Math.Min(backoff.TotalMilliseconds * 2, maxBackoff.TotalMilliseconds));
-            }
+            Exception? error = null;
+            try { await ConnectOnceAsync(user, ct); }
+            catch (Exception ex) { error = ex; }
+            _connected = false;
+            if (ct.IsCancellationRequested) return;
+            if (error != null) _onError?.Invoke(error);
+
+            // Wait before reconnecting, also when the server ended the stream cleanly
+            var wait = _backoff;
+            _backoff = wait * 2 < MaxBackoff ? wait * 2 : MaxBackoff;
+            try { await Task.Delay(wait, ct); } catch (OperationCanceledException) { return; }
         }
     }
 
     private async Task ConnectOnceAsync(UserContext? user, CancellationToken ct)
     {
-        var baseUrl = _config.SseUrl ?? _config.BaseUrl;
-        var url = $"{baseUrl}/api/v1/sdk/stream?token={Uri.EscapeDataString(_config.ApiKey)}";
-        if (user != null && !string.IsNullOrEmpty(user.Id))
-            url += $"&user_id={Uri.EscapeDataString(user.Id)}";
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            await ReadStreamAsync(user, idle);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException("the stream went silent");
+        }
+    }
 
-        var request = new HttpRequestMessage(HttpMethod.Get, url);
+    private async Task ReadStreamAsync(UserContext? user, CancellationTokenSource idle)
+    {
+        var ct = idle.Token;
+        idle.CancelAfter(_idleTimeout);
+
+        var baseUrl = _config.SseUrl ?? _config.BaseUrl;
+        var url = $"{baseUrl}/api/v1/sdk/stream";
+        if (user != null && !string.IsNullOrEmpty(user.Id))
+            url += $"?user_id={Uri.EscapeDataString(user.Id)}";
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.ApiKey);
         request.Headers.Add("Accept", "text/event-stream");
         request.Headers.Add("Cache-Control", "no-cache");
         request.Headers.Add("X-SDK-Name", "rollgate-dotnet");
         request.Headers.Add("X-SDK-Version", "0.1.0");
 
-        var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
 
         _connected = true;
@@ -90,6 +120,7 @@ public class SSEClient : IDisposable
         {
             var line = await reader.ReadLineAsync(ct);
             if (line == null) break; // Stream ended
+            idle.CancelAfter(_idleTimeout);
 
             if (line == "")
             {
@@ -112,6 +143,10 @@ public class SSEClient : IDisposable
 
     private void HandleEvent(string eventType, string data)
     {
+        // Only an event proves that the stream works: a 200 alone does not
+        _backoff = InitialBackoff;
+
+        if (eventType is "init" or "flag-changed") _onChange?.Invoke();
         if (_onFlags == null) return;
 
         try

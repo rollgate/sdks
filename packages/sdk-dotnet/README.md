@@ -45,7 +45,7 @@ var config = new RollgateConfig
     BaseUrl = "https://api.rollgate.io",       // optional
     Timeout = TimeSpan.FromSeconds(5),          // optional
     RefreshInterval = TimeSpan.FromSeconds(30), // optional, TimeSpan.Zero to disable polling
-    EnableStreaming = false,                     // optional, enable SSE for real-time updates
+    EnableStreaming = false,                     // optional, enable SSE for real-time updates (polling stays on)
     SseUrl = null,                              // optional, custom SSE URL
 
     // Retry configuration
