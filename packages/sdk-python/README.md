@@ -280,6 +280,8 @@ Reason kinds:
 | `email`      | `str?`  | User email                      |
 | `attributes` | `dict?` | Custom attributes for targeting |
 
+Email and attributes are sent to the API with every flags request, so that rules and segments can use them: pass only what your rules need, up to about 5 KB of strings, numbers and booleans. Above that, or when they cannot be written as JSON, a warning is logged and only the user ID is sent.
+
 ## Documentation
 
 - [Getting Started](https://rollgate.io/docs/quickstart)

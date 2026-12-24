@@ -64,6 +64,8 @@ await client.identify({
 });
 ```
 
+Email and attributes are sent to the API with every flags request, so that rules and segments can use them: pass only what your rules need, up to about 5 KB of strings, numbers and booleans. Above that, or when they cannot be written as JSON, a warning goes to the console and only the user ID is sent. With `enableStreaming`, use a server key: the values pushed to a client key are evaluated for the user ID only.
+
 ## API
 
 | Method                           | Description                                 |

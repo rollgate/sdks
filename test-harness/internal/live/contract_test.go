@@ -353,6 +353,8 @@ var attributeCases = []struct {
 	{"boolean", Condition{"beta", "equals", "true"}, protocol.UserContext{Attributes: map[string]any{"beta": true}}},
 	{"number", Condition{"age", "gte", "18"}, protocol.UserContext{Attributes: map[string]any{"age": 30}}},
 	{"unicode", Condition{"city", "equals", "Forlì 日本"}, protocol.UserContext{Attributes: map[string]any{"city": "Forlì 日本"}}},
+	// Its base64 has "/" and "+" in it: the URL-safe alphabet is not accepted.
+	{"base64", Condition{"plan", "equals", "?>?>~~?>?>"}, protocol.UserContext{Attributes: map[string]any{"plan": "?>?>~~?>?>"}}},
 	{"email", Condition{"email", "ends_with", "@acme.com"}, protocol.UserContext{Email: "a@acme.com"}},
 }
 
@@ -371,6 +373,13 @@ func attributes(t *testing.T, opts ...option) {
 				assert.False(c, c.enabled(key, true), "before identify")
 				c.identify(u)
 				c.becomes(key, true, 500*time.Millisecond)
+				c.identify(*user("u1"))
+				c.becomes(key, false, 500*time.Millisecond)
+				c.identify(u)
+				c.becomes(key, true, 500*time.Millisecond)
+				resp := c.send(protocol.NewResetCommand())
+				require.False(c, resp.IsError(), "reset: %s", resp.Message)
+				c.becomes(key, false, 500*time.Millisecond)
 			})
 		})
 	}
@@ -379,17 +388,59 @@ func attributes(t *testing.T, opts ...option) {
 func TestAttributeRules(t *testing.T)          { attributes(t) }
 func TestAttributeRulesStreaming(t *testing.T) { attributes(t, streaming) }
 
-func TestSegmentRule(t *testing.T) {
+// The attributes given at init are used, and still are in the refetches after a change.
+func attributesFromInit(t *testing.T, opts ...option) {
 	check(t, func(c *contract) {
-		id, err := api.CreateSegment(c.ctx, "pro-users", []Condition{{"plan", "equals", "pro"}})
+		pro := Condition{"plan", "equals", "pro"}
+		adult := Condition{"age", "gte", "18"}
+		beta := Condition{"beta", "equals", "true"}
+		c.flag(Flag{Key: "from-init", Enabled: true, Rules: rule(pro, adult, beta)})
+		c.flag(Flag{Key: "later", Rules: rule(pro, adult, beta)})
+		c.mustInit(&protocol.UserContext{ID: "u1", Attributes: map[string]any{"plan": "pro", "age": 30.5, "beta": true}}, opts...)
+		assert.True(c, c.enabled("from-init", false), "from init")
+		assert.False(c, c.enabled("later", true), "still off")
+		c.flag(Flag{Key: "later", Enabled: true, Rules: rule(pro, adult, beta)})
+		c.becomes("later", true, 2*time.Second)
+		assert.True(c, c.enabled("from-init", false), "after the change")
+	})
+}
+
+func TestAttributesFromInit(t *testing.T) {
+	attributesFromInit(t, polling(300*time.Millisecond))
+}
+func TestAttributesFromInitStreaming(t *testing.T) { attributesFromInit(t, streaming) }
+
+// Proxies in front of the API refuse a header line over 8 KiB, the API alone does
+// not: too many attributes must cost the attributes, not every flag.
+func TestTooManyAttributesStillTargetsByID(t *testing.T) {
+	check(t, func(c *contract) {
+		c.flag(Flag{Key: "on-for-target", Enabled: true, TargetUsers: []string{"target"}})
+		c.mustInit(&protocol.UserContext{ID: "target", Attributes: map[string]any{"notes": strings.Repeat("x", 20000)}})
+		assert.True(c, c.enabled("on-for-target", false))
+		for _, e := range proxy.Traffic(FlagsPath) {
+			assert.Less(c, e.LongestHeader, 8000)
+		}
+	})
+}
+
+func TestSegmentRule(t *testing.T)          { segment(t) }
+func TestSegmentRuleStreaming(t *testing.T) { segment(t, streaming) }
+
+func segment(t *testing.T, opts ...option) {
+	check(t, func(c *contract) {
+		id, err := api.CreateSegment(c.ctx, fmt.Sprint(c.Name(), time.Now().UnixNano()), []Condition{{"plan", "equals", "pro"}})
 		require.NoError(c.T, err, "setup")
 		r := rule()
 		r[0].SegmentID = id
 		c.flag(Flag{Key: "segment", Enabled: true, Rules: r})
 		u := protocol.UserContext{ID: "u1", Attributes: map[string]any{"plan": "pro"}}
 		require.True(c.T, c.ask(&u).Flags["segment"], "setup")
-		c.mustInit(&u)
+		c.mustInit(&u, opts...)
 		assert.True(c, c.enabled("segment", false), "segment rule")
+		c.identify(*user("u1"))
+		c.becomes("segment", false, 500*time.Millisecond)
+		c.identify(u)
+		c.becomes("segment", true, 500*time.Millisecond)
 	})
 }
 
@@ -523,9 +574,23 @@ func TestOutageWithoutErrorHandler(t *testing.T) {
 		c.flag(Flag{Key: "kept", Enabled: true, Rollout: 100})
 		c.mustInit(nil, polling(300*time.Millisecond), func(p *protocol.Config) { p.NoErrorHandler = true })
 		proxy.Inject(FlagsPath, Fault{Status: http.StatusInternalServerError})
+		// A Node client closed while it waits for a retry still sends it, and the next
+		// test would count it: let it go now. Not a check: the circuit may be open.
+		defer func() {
+			proxy.Heal()
+			for i := 0; i < 60 && !answered(FlagsPath); i++ {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}()
 		time.Sleep(2500 * time.Millisecond)
 		assert.True(c, c.enabled("kept", false))
 	})
+}
+
+// answered tells whether the API, not a fault, gave the last answer on a path.
+func answered(path string) bool {
+	log := proxy.Traffic(path)
+	return len(log) > 0 && !log[len(log)-1].Injected
 }
 
 func TestCloseStopsAndFlushes(t *testing.T) {

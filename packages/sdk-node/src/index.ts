@@ -203,6 +203,35 @@ export interface UserContext {
   attributes?: Record<string, string | number | boolean>;
 }
 
+// Proxies in front of the API refuse header lines over 8 KiB with a 400, which
+// would fail the whole request.
+const MAX_USER_CONTEXT_HEADER = 7000;
+
+/**
+ * X-User-Context value, or null when the user_id parameter is enough.
+ * Throws when the user can only be sent by ID.
+ */
+function encodeUserContext(user: UserContext | null): string | null {
+  if (!user?.id) return null;
+  const { email, attributes } = user;
+  if (!email && (!attributes || Object.keys(attributes).length === 0)) {
+    return null;
+  }
+  // The API refuses the whole context when the id or the email is not a string
+  const context = {
+    id: String(user.id),
+    email: email ? String(email) : undefined,
+    attributes: attributes ?? undefined,
+  };
+  const header = Buffer.from(JSON.stringify(context)).toString("base64");
+  if (header.length > MAX_USER_CONTEXT_HEADER) {
+    throw new Error(
+      `${header.length} characters once encoded, the limit is ${MAX_USER_CONTEXT_HEADER}`,
+    );
+  }
+  return header;
+}
+
 /**
  * Per-request evaluation context for server-side use.
  * Allows evaluating flags for different users without mutating client state.
@@ -241,6 +270,7 @@ export class RollgateClient extends EventEmitter {
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   private eventSource: EventSource | null = null;
   private userContext: UserContext | null = null;
+  private warnedUser: UserContext | null = null;
   private circuitBreaker: CircuitBreaker;
   private cache: FlagCache;
   private dedup: RequestDeduplicator;
@@ -526,8 +556,13 @@ export class RollgateClient extends EventEmitter {
       try {
         const data = JSON.parse(event.data) as FlagsResponse;
         // Only use init if we don't have rules (fallback mode)
-        if (!this.rules) {
+        // init is evaluated for the user ID alone: with a server key the rules
+        // follow at once, so values that count the attributes are kept meanwhile
+        const rulesFollow = /^(rg|sb)_server_/.test(this.config.apiKey);
+        if (!this.rules && !(rulesFollow && this.userHeader())) {
           this.flags = new Map(Object.entries(data.flags || {}));
+          // These are not the flags the ETag names: a 304 would keep them
+          this.lastETag = null;
           this.emit("flags-updated", this.getAllFlags());
         }
       } catch (e) {
@@ -568,6 +603,22 @@ export class RollgateClient extends EventEmitter {
     };
   }
 
+  /** X-User-Context for the current user; warns once per user when it cannot be sent. */
+  private userHeader(): string | null {
+    try {
+      return encodeUserContext(this.userContext);
+    } catch (e) {
+      if (this.warnedUser !== this.userContext) {
+        this.warnedUser = this.userContext;
+        console.warn(
+          "[Rollgate] User attributes not sent, only the user ID is:",
+          e instanceof Error ? e.message : e,
+        );
+      }
+      return null;
+    }
+  }
+
   /**
    * Fetch all flags from the API with dedup, cache, circuit breaker, retry and timeout
    */
@@ -581,6 +632,7 @@ export class RollgateClient extends EventEmitter {
       if (this.userContext?.id) {
         url.searchParams.set("user_id", this.userContext.id);
       }
+      const userHeader = this.userHeader();
       // Request evaluation reasons from server
       url.searchParams.set("withReasons", "true");
 
@@ -619,6 +671,9 @@ export class RollgateClient extends EventEmitter {
                 "Content-Type": "application/json",
                 ...traceHeaders,
               };
+              if (userHeader) {
+                headers["X-User-Context"] = userHeader;
+              }
               if (this.lastETag) {
                 headers["If-None-Match"] = this.lastETag;
               }

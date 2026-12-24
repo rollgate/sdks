@@ -432,6 +432,33 @@ describe("evaluateFlag", () => {
         );
       });
 
+      it.each([
+        ["gt", [false, false, true]],
+        ["gte", [false, true, true]],
+        ["lt", [true, false, false]],
+        ["lte", [true, true, false]],
+      ])("%s, the name the API sends", (operator, expected) => {
+        const rule = createRule(operator, "10");
+        expect(
+          [5, 10, 15].map((test) =>
+            evaluateFlag(rule, { id: "u", attributes: { test } }),
+          ),
+        ).toEqual(expected);
+      });
+
+      it.each([
+        ["2026-01-01", "2026-06-01", false],
+        ["18abc", "10", false],
+        ["1.10.0", "1.2", false],
+        ["20", "1e1", true],
+        ["-1.5", "-2", true],
+      ])("%s gte %s is %s, as on the server", (test, value, expected) => {
+        const rule = createRule("gte", value);
+        expect(evaluateFlag(rule, { id: "u", attributes: { test } })).toBe(
+          expected,
+        );
+      });
+
       it("should handle string numbers", () => {
         const rule = createRule("greater_than", "10");
         expect(

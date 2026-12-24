@@ -18,18 +18,6 @@ type knownFailure struct {
 // still run and must fail in the declared way: any other failure is a new
 // defect, and once one passes, check asks to remove its entry.
 var known = []knownFailure{
-	{"sdk-node sdk-go sdk-python sdk-java sdk-dotnet", "TestAttributeRules",
-		regexp.MustCompile(`attribute-\w+ did not become true`),
-		"only user_id reaches /sdk/flags: email and attributes never do (/sdk/identify does not exist on the API)"},
-	{"sdk-go sdk-python sdk-java sdk-dotnet", "TestAttributeRulesStreaming",
-		regexp.MustCompile(`attribute-\w+ did not become true`),
-		"same as TestAttributeRules: streaming refetches with user_id only"},
-	{"sdk-node", "TestAttributeRulesStreaming/number",
-		regexp.MustCompile(`attribute-number did not become true`),
-		"the local evaluator knows greater_than/less_than, the API sends gt/gte/lt/lte"},
-	{"sdk-node sdk-go sdk-python sdk-java sdk-dotnet", "TestSegmentRule",
-		regexp.MustCompile(`segment rule`),
-		"segments match on attributes, see TestAttributeRules"},
 	{"sdk-node sdk-go sdk-dotnet", "TestTypedValuesMatchTheAPI",
 		regexp.MustCompile(`typed value`),
 		"getString/getNumber/getJson never read the \"values\" of the answer and return the default"},

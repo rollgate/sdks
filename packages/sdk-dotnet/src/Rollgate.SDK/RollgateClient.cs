@@ -29,6 +29,7 @@ public class RollgateClient : IDisposable
     private Dictionary<string, bool> _flags = new();
     private Dictionary<string, EvaluationReason> _flagReasons = new();
     private UserContext? _user;
+    private string? _userHeader; // _user encoded for X-User-Context, null when its ID is enough
     private string? _lastETag;
     // Requests are numbered when sent: an answer older than the applied one is dropped.
     private long _fetchSeq;
@@ -227,14 +228,15 @@ public class RollgateClient : IDisposable
     public double GetNumber(string flagKey, double defaultValue) => defaultValue;
     public object? GetJson(string flagKey, object? defaultValue) => defaultValue;
 
+    /// <summary>Sets the user for targeting. The user is copied: call it again after changing its attributes.</summary>
     public async Task IdentifyAsync(UserContext user, CancellationToken ct = default)
     {
-        lock (_lock) { _user = user; }
-
-        if (!string.IsNullOrEmpty(user.Id))
+        var header = UserContextHeader.Encode(user);
+        var held = new UserContext { Id = user.Id, Email = user.Email };
+        lock (_lock)
         {
-            try { await SendIdentifyAsync(user, ct); }
-            catch { /* log but don't fail */ }
+            _user = held;
+            _userHeader = header;
         }
 
         await RefreshAsync(ct);
@@ -242,17 +244,10 @@ public class RollgateClient : IDisposable
 
     public async Task ResetAsync(CancellationToken ct = default)
     {
-        UserContext? oldUser;
         lock (_lock)
         {
-            oldUser = _user;
             _user = null;
-        }
-
-        if (oldUser != null && !string.IsNullOrEmpty(oldUser.Id))
-        {
-            try { await SendIdentifyAsync(new UserContext { Id = oldUser.Id }, ct); }
-            catch { }
+            _userHeader = null;
         }
 
         await RefreshAsync(ct);
@@ -344,12 +339,14 @@ public class RollgateClient : IDisposable
         var url = $"{_config.BaseUrl}/api/v1/sdk/flags?withReasons=true";
 
         string? userId;
+        string? userHeader;
         string? etag;
         long seq;
         lock (_lock)
         {
             seq = ++_fetchSeq;
             userId = _user?.Id;
+            userHeader = _userHeader;
             etag = _lastETag;
         }
 
@@ -361,6 +358,8 @@ public class RollgateClient : IDisposable
         request.Headers.Add("X-SDK-Name", "rollgate-dotnet");
         request.Headers.Add("X-SDK-Version", "1.1.0");
 
+        if (userHeader != null)
+            request.Headers.Add(UserContextHeader.Name, userHeader);
         if (!string.IsNullOrEmpty(etag))
             request.Headers.IfNoneMatch.Add(new EntityTagHeaderValue(etag));
 
@@ -474,31 +473,6 @@ public class RollgateClient : IDisposable
                 return seconds;
         }
         return 60;
-    }
-
-    private async Task SendIdentifyAsync(UserContext user, CancellationToken ct)
-    {
-        var url = $"{_config.BaseUrl}/api/v1/sdk/identify";
-        var payload = new
-        {
-            user = new
-            {
-                id = user.Id,
-                email = user.Email,
-                attributes = user.Attributes
-            }
-        };
-
-        var json = JsonSerializer.Serialize(payload);
-        var content = new StringContent(json, Encoding.UTF8, "application/json");
-        var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.ApiKey);
-
-        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        requestCts.CancelAfter(_config.Timeout);
-        var response = await _httpClient.SendAsync(request, requestCts.Token);
-        if (!response.IsSuccessStatusCode)
-            throw new RollgateException($"identify failed with status {(int)response.StatusCode}", ErrorCategory.Server);
     }
 
     private void UseCachedFallback()

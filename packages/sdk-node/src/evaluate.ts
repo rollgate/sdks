@@ -274,12 +274,16 @@ function matchesCondition(condition: Condition, user: UserContext): boolean {
       return !values.includes(value);
     }
     case "greater_than":
+    case "gt":
       return compareNumeric(attrValue, condition.value, ">");
     case "greater_equal":
+    case "gte":
       return compareNumeric(attrValue, condition.value, ">=");
     case "less_than":
+    case "lt":
       return compareNumeric(attrValue, condition.value, "<");
     case "less_equal":
+    case "lte":
       return compareNumeric(attrValue, condition.value, "<=");
     case "regex":
       try {
@@ -316,6 +320,15 @@ function getAttributeValue(
 }
 
 /**
+ * Whole text or NaN, like the server: parseFloat would read "2026-01-01" as 2026.
+ */
+function toNumber(text: string): number {
+  return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(text)
+    ? Number(text)
+    : NaN;
+}
+
+/**
  * Compare two numeric values.
  */
 function compareNumeric(
@@ -323,8 +336,8 @@ function compareNumeric(
   condVal: string,
   op: string,
 ): boolean {
-  const a = parseFloat(String(attrVal));
-  const b = parseFloat(condVal);
+  const a = toNumber(String(attrVal));
+  const b = toNumber(condVal);
   if (isNaN(a) || isNaN(b)) {
     return false;
   }
