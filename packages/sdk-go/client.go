@@ -29,6 +29,7 @@ type Client struct {
 	flags       map[string]bool
 	flagReasons map[string]EvaluationReason
 	user        *UserContext
+	userHeader  string // user encoded for userContextHeader, "" when its ID says it all
 	lastETag    string
 
 	circuitBreaker *CircuitBreaker
@@ -472,91 +473,32 @@ func (c *Client) GetJSON(flagKey string, defaultValue interface{}) interface{} {
 	return defaultValue
 }
 
-// Identify sets the user context for flag targeting.
+// Identify sets the user context for flag targeting. The user is copied: call
+// Identify again after changing its attributes.
 func (c *Client) Identify(ctx context.Context, user *UserContext) error {
+	header, err := encodeUserContext(user)
+	if err != nil && c.config.Logger != nil {
+		c.config.Logger.Warn("user attributes not sent, only the user ID is", "error", err)
+	}
+	if user != nil {
+		held := *user
+		user = &held
+	}
+
 	c.mu.Lock()
 	c.user = user
+	c.userHeader = header
 	c.mu.Unlock()
 
-	// Send identify request to server with user attributes
-	if user != nil && user.ID != "" {
-		if err := c.sendIdentify(ctx, user); err != nil {
-			// Log but don't fail - refresh will still work with user_id param
-			if c.config.Logger != nil {
-				c.config.Logger.Warn("failed to send identify", "error", err)
-			}
-		}
-	}
-
 	return c.Refresh(ctx)
-}
-
-// sendIdentify sends user context to the server for server-side evaluation.
-func (c *Client) sendIdentify(ctx context.Context, user *UserContext) error {
-	u := c.config.BaseURL + "/api/v1/sdk/identify"
-
-	body := map[string]interface{}{
-		"user": map[string]interface{}{
-			"id":         user.ID,
-			"email":      user.Email,
-			"attributes": user.Attributes,
-		},
-	}
-
-	jsonBody, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, io.NopCloser(
-		&bytesReader{data: jsonBody},
-	))
-	if err != nil {
-		return err
-	}
-
-	req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("identify failed with status %d", resp.StatusCode)
-	}
-
-	return nil
-}
-
-// bytesReader wraps a byte slice to implement io.Reader.
-type bytesReader struct {
-	data []byte
-	pos  int
-}
-
-func (r *bytesReader) Read(p []byte) (n int, err error) {
-	if r.pos >= len(r.data) {
-		return 0, io.EOF
-	}
-	n = copy(p, r.data[r.pos:])
-	r.pos += n
-	return n, nil
 }
 
 // Reset clears the user context.
 func (c *Client) Reset(ctx context.Context) error {
 	c.mu.Lock()
-	oldUser := c.user
 	c.user = nil
+	c.userHeader = ""
 	c.mu.Unlock()
-
-	// Clear user session on server
-	if oldUser != nil && oldUser.ID != "" {
-		_ = c.sendIdentify(ctx, &UserContext{ID: oldUser.ID}) // Send empty attributes
-	}
 
 	return c.Refresh(ctx)
 }
@@ -720,6 +662,7 @@ func (c *Client) doFetch(ctx context.Context, statusCode *int, useETag bool) err
 	// Request evaluation reasons from server
 	q.Set("withReasons", "true")
 	u.RawQuery = q.Encode()
+	userHeader := c.userHeader
 	c.fetchSeq++
 	seq := c.fetchSeq
 	sentETag := ""
@@ -738,6 +681,9 @@ func (c *Client) doFetch(ctx context.Context, statusCode *int, useETag bool) err
 	req.Header.Set("X-SDK-Name", "rollgate-go")
 	req.Header.Set("X-SDK-Version", "1.1.0")
 
+	if userHeader != "" {
+		req.Header.Set(userContextHeader, userHeader)
+	}
 	if sentETag != "" {
 		req.Header.Set("If-None-Match", sentETag)
 	}

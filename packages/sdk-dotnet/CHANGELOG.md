@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Fix: targeting rules and segments on email or on a custom attribute did not work, because flags were requested with the user ID only. Email and attributes now go with every flags request, in the `X-User-Context` header. Up to now they were sent to an endpoint that does not exist.
+- Check the flags that have such rules before upgrading: they now follow them. A rule on an attribute starts to match, and an "is not set" rule stops matching users who have the attribute.
+- Up to about 5 KB of strings, numbers and booleans fit. Above that, or when the attributes cannot be written as JSON, a warning goes to `System.Diagnostics.Trace` and only the user ID is sent, as before.
+- `IdentifyAsync` copies the user: call it again after changing its attributes.
+- `IdentifyAsync` and `ResetAsync` no longer make an extra request to an endpoint that does not exist.
+
 ## 1.2.4 (2026-12-23)
 
 - Fix: with `EnableStreaming = true` the client ignored the server's change events, so a flag changed after startup was not seen until the stream reconnected. It now rereads the flags when the stream starts (`init`) and on every `flag-changed` event, and retries (1 s up to 30 s) if that request fails.

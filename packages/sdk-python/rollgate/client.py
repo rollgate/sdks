@@ -3,6 +3,8 @@ Rollgate client for feature flag evaluation.
 """
 
 import asyncio
+import base64
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -81,6 +83,31 @@ class UserContext:
     attributes: Optional[Dict[str, Any]] = None
 
 
+# Proxies in front of the API refuse header lines over 8 KiB with a 400, which would
+# fail the whole request.
+MAX_USER_CONTEXT_HEADER = 7000
+
+
+def _encode_user_context(user: Optional[UserContext]) -> Optional[str]:
+    """X-User-Context value, or None when the user_id parameter is enough.
+
+    Raises when the user can only be sent by ID.
+    """
+    if user is None or not user.id or not (user.email or user.attributes):
+        return None
+    # The API refuses the whole context when the id or the email is not a string
+    context: Dict[str, Any] = {"id": str(user.id)}
+    if user.email:
+        context["email"] = str(user.email)
+    if user.attributes:
+        context["attributes"] = user.attributes
+    raw = json.dumps(context, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    header = base64.b64encode(raw).decode("ascii")
+    if len(header) > MAX_USER_CONTEXT_HEADER:
+        raise ValueError(f"{len(header)} characters once encoded, the limit is {MAX_USER_CONTEXT_HEADER}")
+    return header
+
+
 @dataclass
 class RollgateConfig:
     """Configuration for Rollgate client."""
@@ -142,6 +169,7 @@ class RollgateClient:
         self._flag_reasons: Dict[str, EvaluationReason] = {}
         self._initialized = False
         self._user_context: Optional[UserContext] = None
+        self._warned_user: Optional[UserContext] = None
         self._circuit_breaker = CircuitBreaker(config.circuit_breaker)
         self._cache = FlagCache(config.cache)
         self._last_etag: Optional[str] = None
@@ -426,6 +454,16 @@ class RollgateClient:
 
         return result.data
 
+    def _user_header(self) -> Optional[str]:
+        """X-User-Context for the current user; warns once per user when it cannot be sent."""
+        try:
+            return _encode_user_context(self._user_context)
+        except Exception as e:  # the attributes are the caller's objects
+            if self._warned_user is not self._user_context:
+                self._warned_user = self._user_context
+                logger.warning(f"User attributes not sent, only the user ID is: {e}")
+            return None
+
     async def _single_fetch(self, url: str) -> _FetchResult:
         """Single fetch attempt. Reads client state but does not change it."""
         headers = {
@@ -437,6 +475,9 @@ class RollgateClient:
         params = {"withReasons": "true"}
         if self._user_context:
             params["user_id"] = self._user_context.id
+        user_header = self._user_header()
+        if user_header:
+            headers["X-User-Context"] = user_header
         sent_etag = self._last_etag
         self._fetch_seq += 1
         seq = self._fetch_seq

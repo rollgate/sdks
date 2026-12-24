@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Fix: targeting rules and segments on email or on a custom attribute did not work, because flags were requested with the user ID only. Email and attributes now go with every flags request, in the `X-User-Context` header. Up to now they were sent to an endpoint that does not exist.
+- Check the flags that have such rules before upgrading: they now follow them. A rule on an attribute starts to match, and an "is not set" rule stops matching users who have the attribute.
+- Up to about 5 KB of strings, numbers and booleans fit. Above that, or when the attributes cannot be written as JSON, a warning goes to `Config.Logger` and only the user ID is sent, as before.
+- `Identify` copies the user: call it again after changing its attributes.
+- `Identify` and `Reset` no longer make an extra request to an endpoint that does not exist.
+
 ## 1.2.5 (2026-12-23)
 
 - Fix: with streaming on, a refetch asked by the stream no longer goes through the circuit breaker. After a server outage an open circuit could keep a change unseen for up to a minute with the default settings, and failed refetches could open the circuit for other requests. These refetches keep their own backoff (1 s up to 30 s); one that succeeds closes an open circuit.

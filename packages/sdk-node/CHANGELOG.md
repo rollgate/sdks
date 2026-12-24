@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fix: targeting rules and segments on email or on a custom attribute did not work without streaming, because flags were requested with the user ID only. Email and attributes now go with every flags request, in the `X-User-Context` header. **Up to now they never left your process**: pass only what your rules need.
+- Check the flags that have such rules before upgrading: they now follow them. A rule on an attribute starts to match, and an "is not set" rule stops matching users who have the attribute.
+- Up to about 5 KB of strings, numbers and booleans fit. Above that, or when the attributes cannot be written as JSON, a warning goes to the console and only the user ID is sent, as before.
+- Fix: with streaming on, rules that compare numbers (greater than, less than, and "or equal") never matched: the API calls those operators `gt`, `gte`, `lt` and `lte`, and the SDK did not know these names. A text that only starts with a number, such as a date, no longer counts as that number, as on the server.
+
 ## 1.2.3 (2026-03-17)
 
 - Fix: restore V1 flag format compatibility for production API alignment (incorrect: see the note below)

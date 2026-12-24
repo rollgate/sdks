@@ -34,13 +34,14 @@ type Fault struct {
 
 // Exchange is one request that went through the proxy.
 type Exchange struct {
-	Method       string
-	Path         string
-	Status       int // 0 when the connection was dropped
-	Injected     bool
-	Waited       time.Duration // of the fault's delay: the client may give up before
-	RequestBody  []byte
-	ResponseBody []byte // events and telemetry only
+	Method        string
+	Path          string
+	Status        int // 0 when the connection was dropped
+	Injected      bool
+	Waited        time.Duration // of the fault's delay: the client may give up before
+	LongestHeader int           // of the request, name and value
+	RequestBody   []byte
+	ResponseBody  []byte // events and telemetry only
 }
 
 // Proxy forwards everything to the API unless a fault is set. Only Host changes.
@@ -153,6 +154,9 @@ func (p *Proxy) record(e Exchange) {
 
 func (p *Proxy) serve(w http.ResponseWriter, r *http.Request) {
 	e := Exchange{Method: r.Method, Path: r.URL.Path}
+	for name, values := range r.Header {
+		e.LongestHeader = max(e.LongestHeader, len(name)+len(strings.Join(values, ", ")))
+	}
 	if r.Body != nil {
 		e.RequestBody, _ = io.ReadAll(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(e.RequestBody))

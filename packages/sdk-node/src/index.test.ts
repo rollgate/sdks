@@ -99,6 +99,48 @@ describe("RollgateClient", () => {
       expect(readyHandler).toHaveBeenCalled();
     });
 
+    it.each<[string, UserContext, object | null]>([
+      ["id only", { id: "u" }, null],
+      ["empty attributes", { id: "u", email: "", attributes: {} }, null],
+      ["email", { id: "u", email: "a@b.c" }, { id: "u", email: "a@b.c" }],
+      [
+        "attributes",
+        { id: "u", attributes: { city: "Forlì", n: 1.5, b: true } },
+        { id: "u", attributes: { city: "Forlì", n: 1.5, b: true } },
+      ],
+      [
+        "numeric id",
+        { id: 42 as unknown as string, attributes: { b: true } },
+        { id: "42", attributes: { b: true } },
+      ],
+      ["too large", { id: "u", attributes: { x: "x".repeat(6000) } }, null],
+      [
+        "not serialisable",
+        { id: "u", attributes: { x: BigInt(1) as unknown as number } },
+        null,
+      ],
+    ])("should send X-User-Context: %s", async (name, user, expected) => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockFetch.mockResolvedValueOnce(createMockResponse({ flags: {} }));
+      const client = new RollgateClient({ apiKey: "k", refreshInterval: 0 });
+
+      await client.init(user);
+
+      const [url, { headers }] = mockFetch.mock.calls[0];
+      expect(url).toContain(`user_id=${user.id}`);
+      const sent = headers["X-User-Context"];
+      expect(
+        sent ? JSON.parse(Buffer.from(sent, "base64").toString()) : null,
+      ).toEqual(expected);
+
+      // Once per user, not at every poll
+      mockFetch.mockResolvedValueOnce(createMockResponse({ flags: {} }));
+      await client.refresh();
+      expect(warn).toHaveBeenCalledTimes(/large|serial/.test(name) ? 1 : 0);
+      client.close();
+      warn.mockRestore();
+    });
+
     it("should include user_id in request when user provided", async () => {
       mockFetch.mockResolvedValueOnce(createMockResponse({ flags: {} }));
 
@@ -477,6 +519,40 @@ describe("RollgateClient", () => {
         "new-flag": true,
       });
     });
+
+    // init is evaluated for the user ID alone
+    it.each([
+      ["rg_server_x", true, "kept until the rules arrive"],
+      ["sb_server_x", true, "kept until the rules arrive"],
+      ["rg_client_x", false, "replaced: no rules will come"],
+    ])(
+      "init with key %s and a user with attributes: %s, %s",
+      async (apiKey, expected) => {
+        mockFetch.mockResolvedValue(
+          createMockResponse({ flags: { pro: true } }, { etag: '"a"' }),
+        );
+        const client = new RollgateClient({
+          apiKey,
+          enableStreaming: true,
+          refreshInterval: 0,
+        });
+        await client.init({ id: "u", attributes: { plan: "pro" } });
+        emitSSEEvent("init", { flags: { pro: false } });
+        expect(client.isEnabled("pro")).toBe(expected);
+
+        // The next read must not be told "not modified" about flags init replaced
+        await client.refresh();
+        const { headers } = mockFetch.mock.calls[1][1];
+        expect(headers["If-None-Match"]).toBe(expected ? '"a"' : undefined);
+        expect(client.isEnabled("pro")).toBe(true);
+
+        await client.identify({ id: "u" });
+        emitSSEEvent("init", { flags: { pro: false } });
+        expect(client.isEnabled("pro")).toBe(false);
+        client.close();
+        mockFetch.mockReset();
+      },
+    );
 
     it("should emit connection-error on SSE error", async () => {
       mockFetch.mockResolvedValueOnce(createMockResponse({ flags: {} }));

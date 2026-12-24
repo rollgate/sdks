@@ -105,6 +105,8 @@ boolean enabled = client.isEnabled("premium-feature", false);
 client.reset();
 ```
 
+Email and attributes are sent to the API with every flags request, so that rules and segments can use them: pass only what your rules need, up to about 5 KB of strings, numbers and booleans. Above that, or when they cannot be written as JSON, a warning is logged (`java.util.logging`) and only the user ID is sent.
+
 ## Event Tracking
 
 Track conversion events for A/B testing experiments:

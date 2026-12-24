@@ -114,6 +114,8 @@ enabled := client.IsEnabled("premium-feature", false)
 err = client.Reset(ctx)
 ```
 
+Email and attributes are sent to the API with every flags request, so that rules and segments can use them: pass only what your rules need, up to about 5 KB of strings, numbers and booleans. Above that, or when they cannot be written as JSON, a warning goes to `Config.Logger` and only the user ID is sent.
+
 ## Event Tracking
 
 Track conversion events for A/B testing experiments:

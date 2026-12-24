@@ -37,6 +37,7 @@ public class RollgateClient implements AutoCloseable {
     private Map<String, Boolean> flags = new HashMap<>();
     private Map<String, EvaluationReason> flagReasons = new HashMap<>();
     private UserContext user;
+    private String userHeader; // user encoded for X-User-Context, null when its ID is enough
     private String lastETag;
 
     private final AtomicBoolean ready = new AtomicBoolean(false);
@@ -200,9 +201,11 @@ public class RollgateClient implements AutoCloseable {
      * Set user context for targeting.
      */
     public void identify(UserContext user) throws RollgateException {
+        String header = UserContextHeader.encode(user, objectMapper);
         lock.writeLock().lock();
         try {
             this.user = user;
+            this.userHeader = header;
         } finally {
             lock.writeLock().unlock();
         }
@@ -216,6 +219,7 @@ public class RollgateClient implements AutoCloseable {
         lock.writeLock().lock();
         try {
             this.user = null;
+            this.userHeader = null;
         } finally {
             lock.writeLock().unlock();
         }
@@ -384,9 +388,11 @@ public class RollgateClient implements AutoCloseable {
 
         long seq;
         String sentETag;
+        String sentUser;
         lock.writeLock().lock();
         try {
             seq = ++fetchSeq;
+            sentUser = userHeader;
             sentETag = lastETag;
             if (user != null && user.getId() != null) {
                 urlBuilder.addQueryParameter("user_id", user.getId());
@@ -404,6 +410,9 @@ public class RollgateClient implements AutoCloseable {
             .addHeader("X-SDK-Name", SDK_NAME)
             .addHeader("X-SDK-Version", SDK_VERSION);
 
+        if (sentUser != null) {
+            requestBuilder.addHeader(UserContextHeader.NAME, sentUser);
+        }
         if (sentETag != null) {
             requestBuilder.addHeader("If-None-Match", sentETag);
         }
