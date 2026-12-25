@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.2.4 (2026-12-25)
 
+- Fix: without an `error` listener, one failed background refresh (a network blip was enough) ended the whole Node.js process. It is now logged and the last known flags stay in use. As before, `init()` still rejects when the first fetch fails and nobody listens for `error`.
+- Fix: when the server refused the stream, for example over the connection limit of the plan, the client logged "will reconnect" but never did, and its flags stayed frozen until a restart. It now polls every `refreshInterval` and tries the stream again after 30 seconds, then at growing intervals up to 5 or 6 minutes.
+- Fix: `getValue`, `getString`, `getNumber`, `getJSON` and `getValueDetail` always returned the default for string, number and JSON flags. They now return the value the API evaluated for the user given to `init()` or `identify()`. **If you have such flags, check their values before upgrading: your app starts to receive them.** The default is returned when the flag is off or missing, when its value is not of the type of the default, and for a per-request context of another user, or with attributes on either side. While streaming, a changed value is read from the API right after the change: if that read and its retries fail, the last value stays until the next change or reconnection, unless the flag was turned off.
+- Fix: `identify()` or `reset()` during a refresh could keep the flags of the previous user. If the read for the new user fails, boolean flags still keep the last known values, as before, unless streaming with a server key.
+- Fix: with a client key and streaming, the second of two changes close together could be missed.
+- Fix: `close()` no longer rejects when the last telemetry cannot be sent: it logs it and closes the rest. Called before `init()` ends, it no longer leaves polling or a stream running.
 - Fix: targeting rules and segments on email or on a custom attribute did not work without streaming, because flags were requested with the user ID only. Email and attributes now go with every flags request, in the `X-User-Context` header. **Up to now they never left your process**: pass only what your rules need.
 - Check the flags that have such rules before upgrading: they now follow them. A rule on an attribute starts to match, and an "is not set" rule stops matching users who have the attribute.
 - Up to about 5 KB of strings, numbers and booleans fit. Above that, or when the attributes cannot be written as JSON, a warning goes to the console and only the user ID is sent, as before.

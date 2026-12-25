@@ -244,6 +244,16 @@ export interface EvalContext {
 interface FlagsResponse {
   flags: Record<string, boolean>;
   reasons?: Record<string, EvaluationReason>;
+  values?: Record<string, ServerValue>;
+}
+
+/** A flag value with its type, as the server evaluated it for one user. */
+interface ServerValue {
+  type: string;
+  value: unknown;
+  enabled: boolean;
+  reason?: EvaluationReason;
+  variationId?: string;
 }
 
 export class RollgateClient extends EventEmitter {
@@ -261,7 +271,8 @@ export class RollgateClient extends EventEmitter {
     events: EventCollectorConfig;
   };
   private flags: Map<string, boolean> = new Map();
-  private flagValues: Map<string, unknown> = new Map(); // V2: typed values
+  private serverValues: Record<string, ServerValue> = {};
+  private serverValuesVersion = -1; // The userVersion they were evaluated for
   private flagReasons: Map<string, EvaluationReason> | null = null; // Reasons from server
   private rules: Record<string, FlagRule> | null = null; // Rules for client-side evaluation
   private rulesV2: Record<string, FlagRuleV2> | null = null; // V2 rules with variations
@@ -269,7 +280,13 @@ export class RollgateClient extends EventEmitter {
   private initialized: boolean = false;
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   private eventSource: EventSource | null = null;
+  private static streamRetryMs = 30_000; // First wait after a refused stream, doubles up to 5 minutes
+  private streamRetries = 0;
+  private streamRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamLive: boolean = false; // Rules are being pushed: nothing fetched is newer
   private userContext: UserContext | null = null;
+  private closes = 0;
+  private userVersion = 0; // Tells an answer for the previous user from one for this
   private warnedUser: UserContext | null = null;
   private circuitBreaker: CircuitBreaker;
   private cache: FlagCache;
@@ -453,7 +470,10 @@ export class RollgateClient extends EventEmitter {
    * Initialize the client and fetch initial flags
    */
   async init(user?: UserContext): Promise<void> {
-    this.userContext = user || null;
+    if (this.userContext !== (user || null)) {
+      this.setUser(user || null);
+    }
+    const closes = this.closes;
 
     // Try to load cached flags first
     await this.cache.load();
@@ -467,6 +487,9 @@ export class RollgateClient extends EventEmitter {
 
     // Fetch fresh flags (will use cached as fallback if fetch fails)
     await this.fetchFlags();
+    if (closes !== this.closes) {
+      return; // close() came first: start nothing
+    }
     this.initialized = true;
 
     if (this.config.enableStreaming) {
@@ -492,9 +515,145 @@ export class RollgateClient extends EventEmitter {
       clearInterval(this.pollInterval);
     }
     this.pollInterval = setInterval(
-      () => this.fetchFlags(),
+      () => this.inBackground(this.fetchFlags()),
       this.config.refreshInterval,
     );
+  }
+
+  private clearStreamRetry(): void {
+    if (this.streamRetryTimer) {
+      clearTimeout(this.streamRetryTimer);
+      this.streamRetryTimer = null;
+    }
+  }
+
+  private stopPolling(): void {
+    if (this.pollInterval) {
+      clearInterval(this.pollInterval);
+      this.pollInterval = null;
+    }
+  }
+
+  /**
+   * Nobody awaits a background refresh: a rejection would end the host process.
+   * A fetch rejects when "error" has no listener, or when a listener throws.
+   */
+  private async inBackground(work: Promise<void>): Promise<void> {
+    try {
+      await work;
+    } catch (e) {
+      // A failed request is a RollgateError, and fetchFlags has logged it
+      if (!(e instanceof RollgateError)) {
+        console.error("[Rollgate] A listener threw during a refresh:", e);
+      }
+    }
+  }
+
+  /**
+   * The server refused the stream (connection limit, 5xx): EventSource gives up
+   * for good on such an answer. Poll meanwhile, and try the stream again later.
+   */
+  private fallBackFromStream(): void {
+    this.eventSource?.close();
+    this.eventSource = null;
+
+    const poll = () => this.inBackground(this.refreshRulesOrFlags());
+    const canPoll = this.config.refreshInterval > 0;
+    if (canPoll && !this.pollInterval) {
+      this.lastETag = null; // The stream may have changed the flags it names
+      this.pollInterval = setInterval(poll, this.config.refreshInterval);
+      poll();
+    }
+
+    const wait =
+      Math.min(
+        RollgateClient.streamRetryMs * 2 ** this.streamRetries,
+        300_000,
+      ) *
+      (1 + Math.random() * 0.2);
+    this.streamRetries = Math.min(this.streamRetries + 1, 10);
+    this.clearStreamRetry();
+    this.streamRetryTimer = setTimeout(() => this.startStreaming(), wait);
+    console.warn(
+      `[Rollgate] Stream refused, next attempt in ${Math.round(wait / 1000)}s. ` +
+        (canPoll
+          ? `Meanwhile polling every ${this.config.refreshInterval / 1000}s`
+          : "Flags do not update meanwhile: refreshInterval is 0"),
+    );
+  }
+
+  /** Only server keys may read the rules, which per-request contexts need. */
+  private isServerKey(): boolean {
+    return /^(rg|sb)_server_/.test(this.config.apiKey);
+  }
+
+  private async refreshRulesOrFlags(): Promise<void> {
+    if (!this.isServerKey()) {
+      return this.fetchFlags();
+    }
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.config.timeout);
+    try {
+      const response = await fetch(`${this.config.baseUrl}/api/v1/sdk/rules`, {
+        headers: { Authorization: `Bearer ${this.config.apiKey}` },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw await RollgateError.fromHTTPResponse(response);
+      }
+      const data = (await response.json()) as RulesPayload;
+      // Stopped meanwhile: closed, or the stream is back and is newer
+      if (this.pollInterval && !this.streamLive) {
+        this.applyRules(data);
+      }
+    } catch (e) {
+      const error = e instanceof RollgateError ? e : classifyError(e);
+      console.error("[Rollgate] Error fetching rules:", error.message);
+      this.emit("error", error);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  private applyRules(data: RulesPayload): void {
+    this.rules = data.flags;
+    this.rulesVersion = data.version;
+
+    // Re-evaluate all flags with current user context
+    const evaluated = evaluateAllFlags(this.rules, this.userContext);
+    const oldFlags = new Map(this.flags);
+    this.flags = new Map(Object.entries(evaluated));
+
+    // Emit change events for any flags that changed
+    for (const [key, value] of this.flags) {
+      const oldValue = oldFlags.get(key);
+      if (oldValue !== value) {
+        this.emit("flag-changed", key, value, oldValue);
+      }
+    }
+
+    this.emit("rules-updated", data.version);
+    this.emit("flags-updated", this.getAllFlags());
+
+    if (this.hasTypedFlags()) {
+      this.inBackground(this.refetchFlags());
+    }
+  }
+
+  /** A read already in flight may have been answered before the change: read again. */
+  private async refetchFlags(): Promise<void> {
+    if (this.dedup.isInflight(`fetch-flags:${this.userVersion}`)) {
+      await this.inBackground(this.fetchFlags());
+    }
+    await this.fetchFlags();
+  }
+
+  /** String, number and JSON values are evaluated by the server only. */
+  private hasTypedFlags(): boolean {
+    return Object.values(this.rules ?? {}).some((rule) => {
+      const { type } = rule as { type?: string };
+      return type !== undefined && type !== "boolean";
+    });
   }
 
   /**
@@ -519,33 +678,24 @@ export class RollgateClient extends EventEmitter {
       url.searchParams.set("user_id", this.userContext.id);
     }
 
+    this.eventSource?.close(); // Left by an earlier init()
+    this.clearStreamRetry();
     this.eventSource = new ES(url.toString(), {
       // @ts-ignore - withCredentials for browser compatibility
       withCredentials: false,
+    });
+
+    this.eventSource.addEventListener("open", () => {
+      this.streamRetries = 0;
+      this.stopPolling();
     });
 
     // Handle rules-full event (client-side evaluation mode)
     this.eventSource.addEventListener("rules-full", ((event: MessageEvent) => {
       try {
         const data = JSON.parse(event.data) as RulesPayload;
-        this.rules = data.flags;
-        this.rulesVersion = data.version;
-
-        // Re-evaluate all flags with current user context
-        const evaluated = evaluateAllFlags(this.rules, this.userContext);
-        const oldFlags = new Map(this.flags);
-        this.flags = new Map(Object.entries(evaluated));
-
-        // Emit change events for any flags that changed
-        for (const [key, value] of this.flags) {
-          const oldValue = oldFlags.get(key);
-          if (oldValue !== value) {
-            this.emit("flag-changed", key, value, oldValue);
-          }
-        }
-
-        this.emit("rules-updated", data.version);
-        this.emit("flags-updated", this.getAllFlags());
+        this.streamLive = true;
+        this.applyRules(data);
       } catch (e) {
         console.error("[Rollgate] Failed to parse rules-full event:", e);
       }
@@ -558,12 +708,17 @@ export class RollgateClient extends EventEmitter {
         // Only use init if we don't have rules (fallback mode)
         // init is evaluated for the user ID alone: with a server key the rules
         // follow at once, so values that count the attributes are kept meanwhile
-        const rulesFollow = /^(rg|sb)_server_/.test(this.config.apiKey);
-        if (!this.rules && !(rulesFollow && this.userHeader())) {
+        if (!this.rules && !(this.isServerKey() && this.userHeader())) {
           this.flags = new Map(Object.entries(data.flags || {}));
           // These are not the flags the ETag names: a 304 would keep them
           this.lastETag = null;
           this.emit("flags-updated", this.getAllFlags());
+
+          // init has no typed values, and counts only the ID of the user the
+          // stream opened with. No rules follow with a client key: read the rest
+          if (!this.isServerKey()) {
+            this.inBackground(this.refetchFlags());
+          }
         }
       } catch (e) {
         console.error("[Rollgate] Failed to parse init event:", e);
@@ -575,7 +730,7 @@ export class RollgateClient extends EventEmitter {
       // If we have rules, we'll get a rules-full event shortly
       // If not, refetch all flags to get values evaluated for current user context
       if (!this.rules) {
-        this.fetchFlags();
+        this.inBackground(this.refetchFlags());
       }
     });
 
@@ -598,9 +753,20 @@ export class RollgateClient extends EventEmitter {
     }) as (event: Event) => void);
 
     this.eventSource.onerror = () => {
-      console.warn("[Rollgate] SSE connection error, will reconnect...");
+      this.streamLive = false;
+      if (this.eventSource?.readyState === 2 /* CLOSED */) {
+        this.fallBackFromStream();
+      } else {
+        console.warn("[Rollgate] SSE connection error, will reconnect...");
+      }
       this.emit("connection-error");
     };
+  }
+
+  private setUser(user: UserContext | null): void {
+    this.userContext = user;
+    this.userVersion++;
+    this.lastETag = null; // It names the flags of the previous user
   }
 
   /** X-User-Context for the current user; warns once per user when it cannot be sent. */
@@ -624,7 +790,9 @@ export class RollgateClient extends EventEmitter {
    */
   private async fetchFlags(): Promise<void> {
     // Use request deduplication to avoid concurrent identical requests
-    return this.dedup.dedupe("fetch-flags", async () => {
+    // for the same user: an answer for the previous one is of no use to identify()
+    const userVersion = this.userVersion;
+    return this.dedup.dedupe(`fetch-flags:${userVersion}`, async () => {
       const url = new URL(`${this.config.baseUrl}/api/v1/sdk/flags`);
       const endpoint = "/api/v1/sdk/flags";
       const startTime = Date.now();
@@ -648,6 +816,7 @@ export class RollgateClient extends EventEmitter {
       let attempts = 1;
       let statusCode = 0;
       let notModified = false;
+      let newETag: string | null = null;
 
       try {
         // Execute through circuit breaker - the circuit breaker wraps the retry logic
@@ -710,11 +879,8 @@ export class RollgateClient extends EventEmitter {
                 throw error;
               }
 
-              // Store the new ETag for next request
-              const newETag = response.headers.get("ETag");
-              if (newETag) {
-                this.lastETag = newETag;
-              }
+              // Stored only once the body is applied
+              newETag = response.headers.get("ETag");
 
               return (await response.json()) as FlagsResponse;
             } finally {
@@ -779,11 +945,14 @@ export class RollgateClient extends EventEmitter {
           );
         }
 
-        this.emit("error", classifiedError);
-        this.emit("retry-exhausted", { attempts, error: classifiedError });
+        try {
+          this.emit("error", classifiedError); // Throws when nobody listens
+        } finally {
+          this.emit("retry-exhausted", { attempts, error: classifiedError });
 
-        // Try to use cached flags as fallback
-        this.useCachedFallback();
+          // Try to use cached flags as fallback
+          this.useCachedFallback();
+        }
         return;
       }
 
@@ -801,8 +970,25 @@ export class RollgateClient extends EventEmitter {
         this.emit("retry-success", { attempts });
       }
 
+      // identify() or reset() came meanwhile: these flags are another user's
+      if (userVersion !== this.userVersion) {
+        return;
+      }
+      if (newETag) {
+        this.lastETag = newETag;
+      }
+
       // Update cache with fresh data
       this.cache.set("flags", data.flags || {});
+
+      this.serverValues = data.values ?? {};
+      this.serverValuesVersion = userVersion;
+
+      // The pushed rules are newer than this answer
+      if (this.streamLive) {
+        this.emit("flags-updated", this.getAllFlags());
+        return;
+      }
 
       const oldFlags = new Map(this.flags);
       this.flags = new Map(Object.entries(data.flags || {}));
@@ -828,6 +1014,10 @@ export class RollgateClient extends EventEmitter {
    * Use cached flags as fallback when fetch fails
    */
   private useCachedFallback(): void {
+    // The cache holds the last read; the rules are newer and know the user
+    if (this.rules) {
+      return;
+    }
     const cached = this.cache.get();
     if (cached) {
       const oldFlags = new Map(this.flags);
@@ -902,8 +1092,8 @@ export class RollgateClient extends EventEmitter {
    * For non-boolean flags (string, number, json), returns the typed value.
    * Falls back to defaultValue if flag not found or disabled.
    *
-   * Note: This method requires V2 rules to work properly. In V1 mode, it will
-   * fall back to isEnabled() for boolean flags or return defaultValue.
+   * Strings, numbers and JSON are evaluated by the server for the user given to
+   * init() or identify(): with a context for another user, defaultValue is returned.
    */
   getValue<T>(flagKey: string, defaultValue: T, context?: EvalContext): T {
     if (!this.initialized) {
@@ -936,12 +1126,9 @@ export class RollgateClient extends EventEmitter {
       }
     }
 
-    // Check v2 values map if available
-    if (this.flagValues.has(flagKey)) {
-      const val = this.flagValues.get(flagKey);
-      if (val !== undefined) {
-        return val as T;
-      }
+    const typed = this.serverValue(flagKey, defaultValue, context);
+    if (typed) {
+      return typed.value as T;
     }
 
     // Final fallback to boolean flags map
@@ -951,6 +1138,45 @@ export class RollgateClient extends EventEmitter {
     }
 
     return defaultValue;
+  }
+
+  /**
+   * The server's value for a string, number or JSON flag. Undefined when it was
+   * evaluated for another user, is off, or is not of the type of defaultValue.
+   */
+  private serverValue(
+    flagKey: string,
+    defaultValue: unknown,
+    context?: EvalContext,
+  ): ServerValue | undefined {
+    const entry = Object.prototype.hasOwnProperty.call(
+      this.serverValues,
+      flagKey,
+    )
+      ? this.serverValues[flagKey]
+      : undefined;
+    const user = this.userContext;
+    const sameUser =
+      this.serverValuesVersion === this.userVersion &&
+      (!context ||
+        (context.userId === user?.id &&
+          !context.attributes &&
+          !user?.attributes &&
+          !user?.email));
+    // Pushed rules may be newer than the values
+    const offByRules = this.rules && !this.rules[flagKey]?.enabled;
+    const sameType =
+      defaultValue === null ||
+      defaultValue === undefined ||
+      typeof entry?.value === typeof defaultValue;
+    return entry?.enabled &&
+      !offByRules &&
+      entry.type !== "boolean" &&
+      entry.value !== null &&
+      sameUser &&
+      sameType
+      ? entry
+      : undefined;
   }
 
   /**
@@ -1078,6 +1304,15 @@ export class RollgateClient extends EventEmitter {
       };
     }
 
+    const typed = this.serverValue(flagKey, defaultValue, context);
+    if (typed) {
+      return {
+        value: typed.value as T,
+        reason: typed.reason ?? { kind: "UNKNOWN" },
+        variationId: typed.variationId,
+      };
+    }
+
     // Fallback: try boolean rules
     if (this.rules && this.rules[flagKey]) {
       const detail = evaluateFlagWithReason(this.rules[flagKey], effectiveUser);
@@ -1088,17 +1323,6 @@ export class RollgateClient extends EventEmitter {
         value: defaultValue,
         reason: detail.reason,
       };
-    }
-
-    // Check v2 values map
-    if (this.flagValues.has(flagKey)) {
-      const val = this.flagValues.get(flagKey);
-      if (val !== undefined) {
-        return {
-          value: val as T,
-          reason: this.flagReasons?.get(flagKey) ?? { kind: "UNKNOWN" },
-        };
-      }
     }
 
     return {
@@ -1135,7 +1359,7 @@ export class RollgateClient extends EventEmitter {
    * In client-side mode, re-evaluates locally without server call.
    */
   async identify(user: UserContext): Promise<void> {
-    this.userContext = user;
+    this.setUser(user);
 
     // If we have rules, re-evaluate locally (no server call needed)
     if (this.rules) {
@@ -1152,6 +1376,9 @@ export class RollgateClient extends EventEmitter {
       }
 
       this.emit("flags-updated", this.getAllFlags());
+      if (this.hasTypedFlags()) {
+        await this.inBackground(this.fetchFlags());
+      }
     } else {
       // Server-side evaluation mode - fetch new flags
       await this.fetchFlags();
@@ -1163,7 +1390,7 @@ export class RollgateClient extends EventEmitter {
    * In client-side mode, re-evaluates locally without server call.
    */
   async reset(): Promise<void> {
-    this.userContext = null;
+    this.setUser(null);
 
     // If we have rules, re-evaluate locally (no server call needed)
     if (this.rules) {
@@ -1180,6 +1407,9 @@ export class RollgateClient extends EventEmitter {
       }
 
       this.emit("flags-updated", this.getAllFlags());
+      if (this.hasTypedFlags()) {
+        await this.inBackground(this.fetchFlags());
+      }
     } else {
       // Server-side evaluation mode - fetch new flags
       await this.fetchFlags();
@@ -1197,21 +1427,26 @@ export class RollgateClient extends EventEmitter {
    * Close the client and clean up resources
    */
   async close(): Promise<void> {
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
-      this.pollInterval = null;
-    }
+    this.closes++;
+    this.stopPolling();
+    this.clearStreamRetry();
 
     if (this.eventSource) {
       this.eventSource.close();
       this.eventSource = null;
     }
 
-    // Stop telemetry (flushes remaining data)
-    await this.telemetry.stop();
-
-    // Stop event collector (flushes remaining events)
-    await this.eventCollector.stop();
+    // Flush what is left. When the API is down it is lost, and the rest still closes
+    for (const collector of [this.telemetry, this.eventCollector]) {
+      try {
+        await collector.stop();
+      } catch (e) {
+        console.error(
+          "[Rollgate] Last flush failed:",
+          e instanceof Error ? e.message : e,
+        );
+      }
+    }
 
     // Close cache (persists if configured)
     this.cache.close();
