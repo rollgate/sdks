@@ -18,18 +18,12 @@ type knownFailure struct {
 // still run and must fail in the declared way: any other failure is a new
 // defect, and once one passes, check asks to remove its entry.
 var known = []knownFailure{
-	{"sdk-node sdk-go sdk-dotnet", "TestTypedValuesMatchTheAPI",
+	{"sdk-go sdk-dotnet", "TestTypedValuesMatchTheAPI",
 		regexp.MustCompile(`typed value`),
 		"getString/getNumber/getJson never read the \"values\" of the answer and return the default"},
 	{"sdk-python sdk-java", "TestTypedValuesMatchTheAPI",
 		regexp.MustCompile(`typed value`),
 		"the SDK has no typed getters: the test service answers the default, change it when they are added"},
-	{"sdk-node", "TestAPIDownKeepsTheValues/truncated",
-		regexp.MustCompile(`kept did not become false`),
-		"the ETag is stored before the body is read: after a truncated answer every poll gets a 304"},
-	{"sdk-node", "TestOutageWithoutErrorHandler",
-		regexp.MustCompile(`UncaughtException`),
-		"a failed poll emits \"error\": with no listener Node ends the application"},
 }
 
 func knownDefect(sdk, test string) *knownFailure {

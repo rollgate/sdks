@@ -25,6 +25,9 @@ const client = new RollgateClient({
   apiKey: "sb_server_your_api_key",
 });
 
+// Without this listener, init() rejects when the first request fails
+client.on("error", (error) => console.error("Rollgate:", error.message));
+
 await client.init();
 
 if (client.isEnabled("new-checkout-flow")) {
@@ -46,6 +49,8 @@ const client = new RollgateClient({
   },
 });
 ```
+
+With `enableStreaming`, each client holds one connection, and plans limit how many can be open at once. A client over the limit polls every `refreshInterval` instead, and tries the stream again later. With a server key and string, number or JSON flags, each of those polls takes two requests.
 
 ## User Targeting
 
@@ -86,6 +91,8 @@ Email and attributes are sent to the API with every flags request, so that rules
 | `flushEvents()`                  | Force flush buffered conversion events      |
 | `getEventStats()`                | Get event buffer stats                      |
 | `close()`                        | Clean up resources                          |
+
+String, number and JSON flags are evaluated by the API for the user given to `init()` or `identify()`. The typed getters return the default when the flag is off or missing, when its value is not of the type of the default, and for a per-request context of another user, or with attributes on either side.
 
 ## Evaluation Reasons
 
