@@ -22,12 +22,15 @@ jobs:
   publish-npm:
     name: Publish npm packages
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: "24" # trusted publishing needs npm >= 11.5.1
           registry-url: "https://registry.npmjs.org"
 
       - run: npm ci
@@ -43,22 +46,27 @@ jobs:
           npm run build --workspace=@rollgate/sdk-react-native
           npm run build --workspace=@rollgate/openfeature-server-provider
 
+      # Trusted Publishing: each package names this repo and this file on npmjs.com.
       - name: Publish npm packages
-        if: ${{ !inputs.dry_run }}
         run: |
+          failed=""
           for pkg in sdk-core sdk-browser sdk-node sdk-react sdk-vue sdk-svelte sdk-angular sdk-react-native openfeature-server-provider; do
-            echo "Publishing @rollgate/$pkg (version from its package.json)..."
-            npm publish --workspace=packages/$pkg --access public || echo "⚠️ $pkg failed or already published"
+            version=$(node -p "require('./packages/$pkg/package.json').version")
+            if [ "$(npm view "@rollgate/$pkg@$version" version 2>/dev/null)" = "$version" ]; then
+              echo "@rollgate/$pkg@$version is already on npm, skipped"
+            elif [ "$DRY_RUN" = "true" ]; then
+              echo "[DRY RUN] Would publish @rollgate/$pkg@$version"
+            else
+              echo "Publishing @rollgate/$pkg@$version..."
+              npm publish --workspace=packages/$pkg --access public || failed="$failed $pkg"
+            fi
           done
+          if [ -n "$failed" ]; then
+            echo "::error::npm publish failed for:$failed"
+            exit 1
+          fi
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      - name: Dry run
-        if: ${{ inputs.dry_run }}
-        run: |
-          for pkg in sdk-core sdk-browser sdk-node sdk-react sdk-vue sdk-svelte sdk-angular sdk-react-native openfeature-server-provider; do
-            echo "[DRY RUN] Would publish @rollgate/$pkg (version from its package.json)"
-          done
+          DRY_RUN: ${{ inputs.dry_run }}
 
   # ── PyPI ───────────────────────────────────────────────────
   publish-pypi:
