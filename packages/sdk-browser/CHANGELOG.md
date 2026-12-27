@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0 (unreleased)
+
+- New: read string, number and JSON flags with `getString()`, `getNumber()`, `getJSON()`, `getValue()` and `getValueDetail()`. They return the default you pass when the flag is off or unknown, and when its value is of another type
+- `flag-changed` is also emitted when only the value of a string, number or JSON flag changes. Its second argument is still the on/off state
+- Fix: `identify()` or `reset()` called during a read kept the flags of the previous user until the next refresh. That answer is now dropped, and the flags of the new user are read
+- Fix: with streaming and no user, a flag with a partial rollout or targeting rules read as on after each connection. It now has the state the API evaluates, as with polling
+- Fix: with streaming, after `identify()` a reconnection brought back the flags of the user the stream was opened with
+- With streaming, the flags are read again after a connection when the project has string, number or JSON flags, when there is no user, and after `identify()`. Each read counts on the requests of your plan
+- Fix: with streaming, a change that arrived during a read could be missed until the next one
+
 ## 1.2.3 (2026-03-17)
 
 - Fix: restore V1 flag format compatibility for production API alignment (incorrect: see the note below)

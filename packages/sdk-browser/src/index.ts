@@ -115,6 +115,16 @@ export interface RollgateClientConfig extends RollgateOptions {
 interface FlagsResponse {
   flags: Record<string, boolean>;
   reasons?: Record<string, EvaluationReason>;
+  /** Typed values. The stream's init event does not carry them. */
+  values?: Record<string, ServerValue>;
+}
+
+/** A flag's value as evaluated by the server */
+interface ServerValue {
+  type: "boolean" | "string" | "number" | "json";
+  value: unknown;
+  enabled: boolean;
+  variationId?: string;
 }
 
 type EventCallback = (...args: unknown[]) => void;
@@ -140,7 +150,13 @@ export class RollgateBrowserClient {
 
   private flags: Map<string, boolean> = new Map();
   private flagReasons: Map<string, EvaluationReason> = new Map();
+  private serverValues: Map<string, ServerValue> = new Map();
+  /** The userVersion that serverValues was evaluated for */
+  private serverValuesVersion: number = -1;
+  /** Grows each time the user changes */
+  private userVersion: number = 0;
   private initialized: boolean = false;
+  private closed: boolean = false;
   private initPromise: Promise<void> | null = null;
   private initResolver: (() => void) | null = null;
   private initRejecter: ((error: Error) => void) | null = null;
@@ -376,6 +392,94 @@ export class RollgateBrowserClient {
   }
 
   /**
+   * Get a flag's value: string, number, JSON or boolean.
+   *
+   * Returns defaultValue when the flag is off or unknown, when its value is not
+   * of the type of defaultValue, and until the flags of the current user are read.
+   * With a boolean default it answers like isEnabled().
+   */
+  getValue(flagKey: string, defaultValue: string): string;
+  getValue(flagKey: string, defaultValue: number): number;
+  getValue(flagKey: string, defaultValue: boolean): boolean;
+  getValue<T>(flagKey: string, defaultValue: T): T;
+  getValue<T>(flagKey: string, defaultValue: T): T {
+    return this.getValueDetail(flagKey, defaultValue).value;
+  }
+
+  /**
+   * Get a flag's value with evaluation reason. The reason is the flag's own, also
+   * when defaultValue is returned because the flag has a value of another type.
+   */
+  getValueDetail<T>(flagKey: string, defaultValue: T): EvaluationDetail<T> {
+    // Handles an uninitialized client and an unknown flag, and counts the evaluation
+    const { value: enabled, reason } = this.isEnabledDetail(flagKey, false);
+
+    const typed = enabled ? this.serverValue(flagKey, defaultValue) : undefined;
+    if (typed) {
+      return {
+        value: typed.value as T,
+        reason,
+        ...(typed.variationId && { variationId: typed.variationId }),
+      };
+    }
+    if (
+      typeof defaultValue === "boolean" &&
+      this.initialized &&
+      this.flags.has(flagKey)
+    ) {
+      return { value: enabled as unknown as T, reason };
+    }
+    return { value: defaultValue, reason };
+  }
+
+  /**
+   * Get a string flag value
+   */
+  getString(flagKey: string, defaultValue: string = ""): string {
+    return this.getValue(flagKey, defaultValue);
+  }
+
+  /**
+   * Get a number flag value
+   */
+  getNumber(flagKey: string, defaultValue: number = 0): number {
+    return this.getValue(flagKey, defaultValue);
+  }
+
+  /**
+   * Get a JSON flag value. The same object is returned until the value changes:
+   * do not modify it.
+   */
+  getJSON<T>(flagKey: string, defaultValue: T): T {
+    return this.getValue<T>(flagKey, defaultValue);
+  }
+
+  /**
+   * The server's value for a string, number or JSON flag. Undefined when it was
+   * evaluated for another user, is off, or is not of the type of defaultValue.
+   */
+  private serverValue(
+    flagKey: string,
+    defaultValue: unknown,
+  ): ServerValue | undefined {
+    const entry = this.serverValues.get(flagKey);
+    if (
+      !entry?.enabled ||
+      entry.type === "boolean" ||
+      entry.value === null ||
+      this.serverValuesVersion !== this.userVersion
+    ) {
+      return undefined;
+    }
+    const sameType =
+      defaultValue === null ||
+      defaultValue === undefined ||
+      (typeof entry.value === typeof defaultValue &&
+        Array.isArray(entry.value) === Array.isArray(defaultValue));
+    return sameType ? entry : undefined;
+  }
+
+  /**
    * Alias for isEnabled (LaunchDarkly compatibility)
    */
   boolVariation(flagKey: string, defaultValue: boolean = false): boolean {
@@ -403,7 +507,7 @@ export class RollgateBrowserClient {
    * Update user context
    */
   async identify(user: UserContext): Promise<void> {
-    this.userContext = user;
+    this.setUser(user);
     await this.fetchFlags();
     this.emit("user-changed", user);
   }
@@ -412,7 +516,7 @@ export class RollgateBrowserClient {
    * Clear user context
    */
   async reset(): Promise<void> {
-    this.userContext = null;
+    this.setUser(null);
     await this.fetchFlags();
     this.emit("user-reset");
   }
@@ -478,6 +582,7 @@ export class RollgateBrowserClient {
    * Close the client and clean up resources
    */
   close(): void {
+    this.closed = true;
     if (this.pollInterval) {
       clearInterval(this.pollInterval);
       this.pollInterval = null;
@@ -521,6 +626,75 @@ export class RollgateBrowserClient {
     this.eventListeners.get(event)?.forEach((cb) => cb(...args));
   }
 
+  private setUser(user: UserContext | null): void {
+    // The ID is all the API gets of the user, so nothing else can change the flags
+    if (user?.id !== this.userContext?.id) {
+      this.userVersion++;
+      this.lastETag = null; // It names the flags of the previous user
+    }
+    this.userContext = user;
+  }
+
+  /** A read already in flight may have been answered before the change: read again. */
+  private async refetchFlags(): Promise<void> {
+    try {
+      if (this.dedup.isInflight(`fetch-flags:${this.userVersion}`)) {
+        await this.fetchFlags().catch(() => {});
+      }
+      if (!this.closed) {
+        await this.fetchFlags();
+      }
+    } catch {
+      // Already reported by the "error" event
+    }
+  }
+
+  /**
+   * The stream's init event: on/off states only, for the user the stream opened with.
+   * - a user ID, still the current one: they are the flags
+   * - no user ID: "off" is off for everyone, "on" says nothing about rollout and
+   *   rules, so the last known state is kept
+   * - the ID of another user, after identify(): they say nothing
+   */
+  private applyInit(
+    states: Record<string, boolean>,
+    streamUser: string | undefined,
+  ): void {
+    const isCurrentUser = !!streamUser && streamUser === this.userContext?.id;
+    if (isCurrentUser || !streamUser) {
+      const oldFlags = this.flags;
+      this.flags = new Map(
+        Object.entries(states)
+          .filter(([key]) => isCurrentUser || oldFlags.has(key))
+          .map(([key, on]) => [
+            key,
+            isCurrentUser ? on : on && oldFlags.get(key)!,
+          ]),
+      );
+      // If the read below fails, what init turned off must stay off
+      this.cache.set("flags", this.allFlags());
+      // These are not the flags the ETag names: a 304 would keep them
+      this.lastETag = null;
+
+      for (const [key, value] of this.flags) {
+        if (oldFlags.get(key) !== value) {
+          this.emit("flag-changed", key, value);
+        }
+      }
+      this.emit("flags-updated", this.allFlags());
+    }
+
+    // Each read counts on the plan's requests: skip it when init said it all, unless
+    // one is in flight, whose older answer would replace what init said
+    const allBoolean = Object.keys(states).every(
+      (key) => this.serverValues.get(key)?.type === "boolean",
+    );
+    const reading = this.dedup.isInflight(`fetch-flags:${this.userVersion}`);
+    if (!isCurrentUser || !allBoolean || reading) {
+      this.refetchFlags();
+    }
+  }
+
   private startPolling(): void {
     if (this.pollInterval) {
       clearInterval(this.pollInterval);
@@ -534,8 +708,9 @@ export class RollgateBrowserClient {
   private startStreaming(): void {
     const url = new URL(`${this.options.sseUrl}/api/v1/sdk/stream`);
     url.searchParams.set("token", this.apiKey);
-    if (this.userContext?.id) {
-      url.searchParams.set("user_id", this.userContext.id);
+    const streamUser = this.userContext?.id;
+    if (streamUser) {
+      url.searchParams.set("user_id", streamUser);
     }
 
     this.eventSource = new EventSource(url.toString());
@@ -543,23 +718,14 @@ export class RollgateBrowserClient {
     this.eventSource.addEventListener("init", (event: MessageEvent) => {
       try {
         const data = JSON.parse(event.data) as FlagsResponse;
-        const oldFlags = new Map(this.flags);
-        this.flags = new Map(Object.entries(data.flags || {}));
-
-        // Emit changes
-        for (const [key, value] of this.flags) {
-          if (oldFlags.get(key) !== value) {
-            this.emit("flag-changed", key, value);
-          }
-        }
-        this.emit("flags-updated", this.allFlags());
+        this.applyInit(data.flags || {}, streamUser);
       } catch (e) {
         console.error("[Rollgate] Failed to parse init event:", e);
       }
     });
 
     this.eventSource.addEventListener("flag-changed", () => {
-      this.fetchFlags();
+      this.refetchFlags();
     });
 
     this.eventSource.onerror = () => {
@@ -569,7 +735,9 @@ export class RollgateBrowserClient {
   }
 
   private async fetchFlags(): Promise<void> {
-    return this.dedup.dedupe("fetch-flags", async () => {
+    // Per user: an answer for the previous one is of no use to identify()
+    const userVersion = this.userVersion;
+    return this.dedup.dedupe(`fetch-flags:${userVersion}`, async () => {
       const url = new URL(`${this.options.baseUrl}/api/v1/sdk/flags`);
       const startTime = Date.now();
 
@@ -585,6 +753,7 @@ export class RollgateBrowserClient {
       }
 
       let statusCode = 0;
+      let newETag: string | null = null;
 
       try {
         const data = await this.circuitBreaker.execute(async () => {
@@ -624,10 +793,7 @@ export class RollgateBrowserClient {
                 throw error;
               }
 
-              const newETag = response.headers.get("ETag");
-              if (newETag) {
-                this.lastETag = newETag;
-              }
+              newETag = response.headers.get("ETag");
 
               return (await response.json()) as FlagsResponse;
             } finally {
@@ -650,6 +816,9 @@ export class RollgateBrowserClient {
             cacheHit: true,
             notModified: true,
           });
+          if (userVersion !== this.userVersion) {
+            return this.readCurrentUser();
+          }
           return;
         }
 
@@ -661,22 +830,27 @@ export class RollgateBrowserClient {
           notModified: false,
         });
 
-        this.cache.set("flags", (data as FlagsResponse).flags || {});
-
-        const oldFlags = new Map(this.flags);
-        this.flags = new Map(
-          Object.entries((data as FlagsResponse).flags || {}),
-        );
-
-        // Store reasons from server response
-        if ((data as FlagsResponse).reasons) {
-          this.flagReasons = new Map(
-            Object.entries((data as FlagsResponse).reasons || {}),
-          );
+        if (userVersion !== this.userVersion) {
+          return this.readCurrentUser();
+        }
+        if (newETag) {
+          this.lastETag = newETag;
         }
 
+        const { flags, reasons, values } = data as FlagsResponse;
+        this.cache.set("flags", flags || {});
+
+        const oldFlags = this.flags;
+        this.flags = new Map(Object.entries(flags || {}));
+
+        // Store reasons from server response
+        if (reasons) {
+          this.flagReasons = new Map(Object.entries(reasons));
+        }
+
+        const changedValues = this.applyValues(values ?? {}, userVersion);
         for (const [key, value] of this.flags) {
-          if (oldFlags.get(key) !== value) {
+          if (oldFlags.get(key) !== value || changedValues.has(key)) {
             this.emit("flag-changed", key, value);
           }
         }
@@ -696,11 +870,53 @@ export class RollgateBrowserClient {
           errorCategory: classifiedError.category,
         });
 
+        if (userVersion !== this.userVersion) {
+          return this.readCurrentUser();
+        }
+
         this.emit("error", classifiedError);
         this.useCachedFallback();
         throw error;
       }
     });
+  }
+
+  /**
+   * The user changed during a read, whose answer is dropped: whoever awaited it
+   * gets the flags of the current user instead.
+   */
+  private async readCurrentUser(): Promise<void> {
+    if (!this.closed && this.serverValuesVersion !== this.userVersion) {
+      await this.fetchFlags();
+    }
+  }
+
+  /**
+   * Store the typed values, and return the keys of the string, number and JSON
+   * flags that are on and changed value. An equal JSON value keeps its object, so
+   * that comparing by reference works.
+   */
+  private applyValues(
+    values: Record<string, ServerValue>,
+    userVersion: number,
+  ): Set<string> {
+    const changed = new Set<string>();
+    const old = this.serverValues;
+    this.serverValues = new Map(
+      Object.entries(values).map(([key, entry]) => {
+        const before = old.get(key);
+        if (JSON.stringify(before?.value) === JSON.stringify(entry.value)) {
+          return [key, { ...entry, value: before?.value }];
+        }
+        // Before the client is ready nobody can have read the old value
+        if (this.initialized && entry.enabled && entry.type !== "boolean") {
+          changed.add(key);
+        }
+        return [key, entry];
+      }),
+    );
+    this.serverValuesVersion = userVersion;
+    return changed;
   }
 
   private useCachedFallback(): void {

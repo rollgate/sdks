@@ -99,6 +99,20 @@ const showFeature = useFlag("feature-key");
 const showBeta = useFlag("beta-feature", false); // With default
 ```
 
+### useFlagValue
+
+Read a string, number or JSON flag:
+
+```tsx
+const headline = useFlagValue("homepage-headline", "Welcome");
+const pageSize = useFlagValue("page-size", 20);
+const theme = useFlagValue("theme", DEFAULT_THEME); // Define objects outside the component
+```
+
+You get the default while loading, while the flags of a new `user` are read, when the flag is off or unknown, and when its value is not of the type of the default. With a boolean default it answers like `useFlag`.
+
+The values of all your flags are sent to the browser, where anyone can read them: do not put secrets in a flag.
+
 ### useFlags
 
 Check multiple flags:
@@ -125,6 +139,7 @@ Access the full context:
 ```tsx
 const {
   isEnabled,
+  getValue,
   isLoading,
   isError,
   isStale,
