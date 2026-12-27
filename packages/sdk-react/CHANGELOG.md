@@ -3,7 +3,7 @@
 ## 1.3.1 (2026-12-27)
 
 - Fix: `isError` stayed true after a failed read even when the next ones succeeded. It now returns to false at the first successful read
-- Fix: in StrictMode, the client closed by React kept polling, and its failure could set `isError` on the one in use
+- Fix: in StrictMode, the client closed by React kept reading, and its failure could set `isError` on the one in use
 - Includes the fixes of sdk-browser 1.3.1: the flags are read again when the first read fails or the stream is refused
 
 ## 1.3.0 (2026-12-27)

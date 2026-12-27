@@ -208,6 +208,19 @@ describe("events", () => {
   });
 });
 
+it("does not emit flags-fetched for a read that the open circuit skips", async () => {
+  const c = create({ circuitBreaker: { failureThreshold: 1 } });
+  await c.init();
+  mockFetch.mockImplementation(offline);
+  await pass(POLL);
+  const sent = reads();
+  const fetched = vi.fn();
+  c.on("flags-fetched", fetched);
+  await c.refresh();
+  expect(reads()).toBe(sent);
+  expect(fetched).not.toHaveBeenCalled();
+});
+
 describe("close() during the first read", () => {
   it("reads nothing when it comes at once, and init() does not hang", async () => {
     const c = create();
@@ -242,6 +255,55 @@ describe("close() during the first read", () => {
       });
     }
   }
+});
+
+describe("close()", () => {
+  it("ends the attempts of a read that is being retried", async () => {
+    mockFetch.mockImplementation(async () => ({
+      ok: false,
+      status: 503,
+      json: async () => ({}),
+    }));
+    const c = create({ retry: { maxRetries: 3 } });
+    await pass(150);
+    expect(reads()).toBe(2); // The retries are on
+    c.close();
+    await pass(60_000);
+    expect(reads()).toBe(2);
+  });
+
+  it("closes the stream", async () => {
+    const c = create({ streaming: true });
+    await c.init();
+    FakeEventSource.last().open(true);
+    c.close();
+    expect(FakeEventSource.last().readyState).toBe(2);
+  });
+});
+
+describe("streaming that cannot start", () => {
+  const cases: Array<[string, RollgateOptions, boolean]> = [
+    ["without EventSource", {}, true],
+    ["without EventSource, first read failed", {}, false],
+    ["with a wrong sseUrl", { sseUrl: "not a url" }, true],
+  ];
+  it.each(cases)("%s logs it and polls", async (name, options, firstReadOk) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    if (name.startsWith("without")) {
+      vi.stubGlobal("EventSource", undefined);
+    }
+    if (!firstReadOk) {
+      mockFetch.mockImplementationOnce(offline);
+    }
+    const c = create({ streaming: true, ...options });
+    await pass();
+    expect(log).toHaveBeenCalledTimes(1);
+    mockFetch.mockImplementation(async () => reply(false));
+    await pass(POLL * 2);
+    expect(reads()).toBe(3);
+    expect(c.isReady()).toBe(true);
+    expect(c.isEnabled("f")).toBe(false);
+  });
 });
 
 describe("a refused stream", () => {

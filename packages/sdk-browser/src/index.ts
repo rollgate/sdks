@@ -724,7 +724,16 @@ export class RollgateBrowserClient {
 
   private startUpdates(): void {
     if (this.options.streaming) {
-      this.startStreaming();
+      try {
+        this.startStreaming();
+      } catch (e) {
+        // No EventSource here (server rendering, some webviews), or a wrong sseUrl
+        this.streamRefused = true;
+        console.error(
+          "[Rollgate] Streaming not available, polling instead:",
+          e,
+        );
+      }
     }
     this.updatePolling();
   }
@@ -835,10 +844,19 @@ export class RollgateBrowserClient {
 
       let statusCode = 0;
       let newETag: string | null = null;
+      const wasClosed = this.closed;
 
       try {
         const data = await this.circuitBreaker.execute(async () => {
           const result = await fetchWithRetry(async () => {
+            if (this.closed && !wasClosed) {
+              // Not retryable: close() ends the attempts
+              throw new RollgateError(
+                "Client closed",
+                "CLIENT_CLOSED",
+                ErrorCategory.INTERNAL,
+              );
+            }
             const controller = new AbortController();
             const timeoutId = setTimeout(
               () => controller.abort(),

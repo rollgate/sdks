@@ -4,10 +4,11 @@
 
 - Fix: when the first read of the flags failed, the client never read them again until the page was reloaded. Polling (or streaming) now starts anyway, and `ready` is emitted at the first successful read. `init()` still rejects, unless `initCanFail` is set
 - Fix: with streaming, when the read after `identify()` or `reset()` failed, the client kept the flags of the previous user. It now polls until it reads those of the new one
-- Fix: when the server refused the stream (connection limit, 5xx), the client kept the last flags for good. It now polls every `refreshInterval`, and tries the stream again after 30 seconds, then less often, up to every 5 minutes. Each poll counts on the requests of your plan
+- Fix: when the server refused the stream (connection limit, 5xx), the client kept the last flags for good. It now polls every `refreshInterval`, and tries the stream again after about 30 seconds, then less often, up to about every 5 minutes. Each poll counts on the requests of your plan
 - Fix: a failed poll, and a failed first read that nobody awaited, left an unhandled promise rejection. They are still reported by the `error` event
-- Fix: `isEnabled()` returned the default inside the first `flags-updated` event
-- Fix: a client closed during its first read kept polling
+- Fix: `isEnabled()` returned the default inside the `flags-updated` event of the first successful read
+- Fix: a client closed during its first read kept polling, and a closed client completed the retries of a failed read
+- With streaming, where `EventSource` does not exist or `sseUrl` is not valid, the client now logs the error and polls. Before, `init()` rejected
 - New: the `flags-fetched` event follows each successful read, also when nothing changed
 
 ## 1.3.0 (2026-12-27)
