@@ -196,6 +196,10 @@ export function RollgateProvider({
       setIsStale(false);
     });
 
+    client.on("flags-fetched", () => {
+      setIsError(false);
+    });
+
     client.on("error", () => {
       setIsError(true);
       // Use cached flags if available
@@ -213,6 +217,9 @@ export function RollgateProvider({
 
     // Wait for initialization
     client.waitForInitialization().catch(() => {
+      if (clientRef.current !== client) {
+        return; // Closed: it says nothing about the client in use
+      }
       setIsError(true);
       setIsLoading(false);
     });
@@ -225,9 +232,12 @@ export function RollgateProvider({
 
   // Handle user changes
   useEffect(() => {
-    if (clientRef.current && user) {
-      clientRef.current.identify(user).catch(() => {
-        setIsError(true);
+    const client = clientRef.current;
+    if (client && user) {
+      client.identify(user).catch(() => {
+        if (clientRef.current === client) {
+          setIsError(true);
+        }
       });
     }
   }, [user?.id, user?.email]);

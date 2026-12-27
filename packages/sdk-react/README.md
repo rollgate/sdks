@@ -238,21 +238,21 @@ function CheckoutButton() {
 
 ### useRollgate() Methods
 
-| Method / Property | Description                            |
-| ----------------- | -------------------------------------- |
-| `isEnabled()`     | Check if a flag is enabled             |
-| `isLoading`       | True while initial flags are loading   |
-| `isError`         | True if there was an error             |
-| `isStale`         | True if using cached/stale flags       |
-| `circuitState`    | Current circuit breaker state          |
-| `flags`           | All flags as key-value object          |
-| `identify(user)`  | Change user context                    |
-| `reset()`         | Clear user context                     |
-| `refresh()`       | Force refresh flags                    |
-| `getMetrics()`    | Get SDK metrics snapshot               |
-| `track(options)`  | Track a conversion event (A/B testing) |
-| `flush()`         | Flush pending events to the server     |
-| `client`          | Access the underlying browser client   |
+| Method / Property | Description                               |
+| ----------------- | ----------------------------------------- |
+| `isEnabled()`     | Check if a flag is enabled                |
+| `isLoading`       | True while initial flags are loading      |
+| `isError`         | True if the last read of the flags failed |
+| `isStale`         | True if using cached/stale flags          |
+| `circuitState`    | Current circuit breaker state             |
+| `flags`           | All flags as key-value object             |
+| `identify(user)`  | Change user context                       |
+| `reset()`         | Clear user context                        |
+| `refresh()`       | Force refresh flags                       |
+| `getMetrics()`    | Get SDK metrics snapshot                  |
+| `track(options)`  | Track a conversion event (A/B testing)    |
+| `flush()`         | Flush pending events to the server        |
+| `client`          | Access the underlying browser client      |
 
 ## Documentation
 

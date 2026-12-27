@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1 (2026-12-27)
+
+- Fix: when the first read of the flags failed, the client never read them again until the page was reloaded. Polling (or streaming) now starts anyway, and `ready` is emitted at the first successful read. `init()` still rejects, unless `initCanFail` is set
+- Fix: with streaming, when the read after `identify()` or `reset()` failed, the client kept the flags of the previous user. It now polls until it reads those of the new one
+- Fix: when the server refused the stream (connection limit, 5xx), the client kept the last flags for good. It now polls every `refreshInterval`, and tries the stream again after 30 seconds, then less often, up to every 5 minutes. Each poll counts on the requests of your plan
+- Fix: a failed poll, and a failed first read that nobody awaited, left an unhandled promise rejection. They are still reported by the `error` event
+- Fix: `isEnabled()` returned the default inside the first `flags-updated` event
+- Fix: a client closed during its first read kept polling
+- New: the `flags-fetched` event follows each successful read, also when nothing changed
+
 ## 1.3.0 (2026-12-27)
 
 - New: read string, number and JSON flags with `getString()`, `getNumber()`, `getJSON()`, `getValue()` and `getValueDetail()`. They return the default you pass when the flag is off or unknown, and when its value is of another type
