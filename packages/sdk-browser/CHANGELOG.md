@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0 (unreleased)
+## 1.3.0 (2026-12-27)
 
 - New: read string, number and JSON flags with `getString()`, `getNumber()`, `getJSON()`, `getValue()` and `getValueDetail()`. They return the default you pass when the flag is off or unknown, and when its value is of another type
 - `flag-changed` is also emitted when only the value of a string, number or JSON flag changes. Its second argument is still the on/off state

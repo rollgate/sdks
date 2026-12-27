@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0 (unreleased)
+## 1.3.0 (2026-12-27)
 
 - New: `useFlagValue()` reads string, number, JSON and boolean flags. `useRollgate()` also returns `getValue`
 - Includes the fixes of sdk-browser 1.3.0, among them: changing the `user` prop during a read kept the flags of the previous user
