@@ -141,6 +141,9 @@ client.on("flag-changed", (key, newValue) => {
 client.on("flags-updated", (flags) => {
   /* Flags refreshed */
 });
+client.on("flags-fetched", () => {
+  /* A read succeeded, also when nothing changed */
+});
 client.on("error", (error) => {
   /* Error occurred */
 });

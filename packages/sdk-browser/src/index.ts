@@ -156,6 +156,7 @@ export class RollgateBrowserClient {
   /** Grows each time the user changes */
   private userVersion: number = 0;
   private initialized: boolean = false;
+  private readyEmitted: boolean = false;
   private closed: boolean = false;
   private initPromise: Promise<void> | null = null;
   private initResolver: (() => void) | null = null;
@@ -163,6 +164,10 @@ export class RollgateBrowserClient {
 
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   private eventSource: EventSource | null = null;
+  /** The server refused the stream: polling replaces it until it opens */
+  private streamRefused: boolean = false;
+  private streamRetries: number = 0;
+  private streamRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private circuitBreaker: CircuitBreaker;
   private cache: FlagCache;
   private dedup: RequestDeduplicator;
@@ -263,6 +268,8 @@ export class RollgateBrowserClient {
       this.initResolver = resolve;
       this.initRejecter = reject;
     });
+    // Whoever does not wait for it still has the "error" event
+    this.initPromise.catch(() => {});
 
     // Auto-start initialization
     this.start();
@@ -280,34 +287,44 @@ export class RollgateBrowserClient {
         this.flags = new Map(Object.entries(cached.flags));
       }
 
-      // Fetch fresh flags
-      await this.fetchFlags();
-
-      // Start update mechanism
-      if (this.options.streaming) {
-        this.startStreaming();
-      } else if (this.options.refreshInterval > 0) {
-        this.startPolling();
+      if (this.closed) {
+        this.initResolver?.();
+        return;
       }
 
-      this.initialized = true;
-      this.eventCollector.start();
-      this.telemetry.start();
-      this.initResolver?.();
-      this.emit("ready");
+      // Fetch fresh flags. If it fails, the updates are what recovers the client
+      try {
+        await this.fetchFlags();
+      } finally {
+        if (!this.closed) {
+          this.startUpdates();
+        }
+      }
+      this.becomeReady();
     } catch (error) {
       if (this.options.initCanFail) {
-        this.initialized = true;
-        this.eventCollector.start();
-        this.telemetry.start();
-        this.initResolver?.();
-        this.emit("ready");
+        this.becomeReady();
       } else {
         this.initRejecter?.(
           error instanceof Error ? error : new Error(String(error)),
         );
       }
     }
+  }
+
+  /** Once: after the first successful read, or after a failed one with initCanFail */
+  private becomeReady(): void {
+    if (this.readyEmitted) {
+      return;
+    }
+    this.readyEmitted = true;
+    this.initialized = true;
+    if (!this.closed) {
+      this.eventCollector.start();
+      this.telemetry.start();
+    }
+    this.initResolver?.();
+    this.emit("ready");
   }
 
   /**
@@ -583,9 +600,10 @@ export class RollgateBrowserClient {
    */
   close(): void {
     this.closed = true;
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
-      this.pollInterval = null;
+    this.updatePolling();
+    if (this.streamRetryTimer) {
+      clearTimeout(this.streamRetryTimer);
+      this.streamRetryTimer = null;
     }
 
     if (this.eventSource) {
@@ -606,7 +624,8 @@ export class RollgateBrowserClient {
   }
 
   /**
-   * Subscribe to events
+   * Subscribe to events. "flags-fetched" follows each successful read, also when
+   * nothing changed; "error" follows a failed one.
    */
   on(event: string, callback: EventCallback): void {
     if (!this.eventListeners.has(event)) {
@@ -631,6 +650,7 @@ export class RollgateBrowserClient {
     if (user?.id !== this.userContext?.id) {
       this.userVersion++;
       this.lastETag = null; // It names the flags of the previous user
+      this.updatePolling();
     }
     this.userContext = user;
   }
@@ -690,18 +710,70 @@ export class RollgateBrowserClient {
       (key) => this.serverValues.get(key)?.type === "boolean",
     );
     const reading = this.dedup.isInflight(`fetch-flags:${this.userVersion}`);
-    if (!isCurrentUser || !allBoolean || reading) {
+    if (!isCurrentUser || !allBoolean || reading || !this.hasRead()) {
       this.refetchFlags();
+    } else {
+      this.emit("flags-fetched");
     }
   }
 
-  private startPolling(): void {
-    if (this.pollInterval) {
-      clearInterval(this.pollInterval);
+  /** True once the flags of the current user have been read */
+  private hasRead(): boolean {
+    return this.serverValuesVersion === this.userVersion;
+  }
+
+  private startUpdates(): void {
+    if (this.options.streaming) {
+      try {
+        this.startStreaming();
+      } catch (e) {
+        // No EventSource here (server rendering, some webviews), or a wrong sseUrl
+        this.streamRefused = true;
+        console.error(
+          "[Rollgate] Streaming not available, polling instead:",
+          e,
+        );
+      }
     }
-    this.pollInterval = setInterval(
-      () => this.fetchFlags(),
-      this.options.refreshInterval,
+    this.updatePolling();
+  }
+
+  /** With streaming, poll only while the stream is refused or the current user is unread. */
+  private updatePolling(): void {
+    const needed =
+      !this.closed &&
+      this.options.refreshInterval > 0 &&
+      (!this.options.streaming || this.streamRefused || !this.hasRead());
+    if (needed && !this.pollInterval) {
+      this.pollInterval = setInterval(() => {
+        // A failure is already reported by the "error" event
+        this.fetchFlags().catch(() => {});
+      }, this.options.refreshInterval);
+    } else if (!needed && this.pollInterval) {
+      clearInterval(this.pollInterval);
+      this.pollInterval = null;
+    }
+  }
+
+  /**
+   * The server refused the stream (connection limit, 5xx): EventSource gives up for
+   * good on such an answer. Poll meanwhile, and try the stream again later.
+   */
+  private fallBackFromStream(): void {
+    this.eventSource = null;
+    this.streamRefused = true;
+    this.updatePolling();
+
+    const wait =
+      Math.min(30_000 * 2 ** this.streamRetries, 300_000) *
+      (1 + Math.random() * 0.2);
+    this.streamRetries = Math.min(this.streamRetries + 1, 10);
+    this.streamRetryTimer = setTimeout(() => this.startStreaming(), wait);
+    console.warn(
+      `[Rollgate] Stream refused, next attempt in ${Math.round(wait / 1000)}s. ` +
+        (this.pollInterval
+          ? `Meanwhile polling every ${this.options.refreshInterval / 1000}s`
+          : "Flags do not update meanwhile: refreshInterval is 0"),
     );
   }
 
@@ -713,9 +785,16 @@ export class RollgateBrowserClient {
       url.searchParams.set("user_id", streamUser);
     }
 
-    this.eventSource = new EventSource(url.toString());
+    const source = new EventSource(url.toString());
+    this.eventSource = source;
 
-    this.eventSource.addEventListener("init", (event: MessageEvent) => {
+    source.addEventListener("open", () => {
+      this.streamRetries = 0;
+      this.streamRefused = false;
+      this.updatePolling();
+    });
+
+    source.addEventListener("init", (event: MessageEvent) => {
       try {
         const data = JSON.parse(event.data) as FlagsResponse;
         this.applyInit(data.flags || {}, streamUser);
@@ -724,17 +803,28 @@ export class RollgateBrowserClient {
       }
     });
 
-    this.eventSource.addEventListener("flag-changed", () => {
+    source.addEventListener("flag-changed", () => {
       this.refetchFlags();
     });
 
-    this.eventSource.onerror = () => {
-      console.warn("[Rollgate] SSE connection error, will reconnect...");
+    source.onerror = () => {
+      if (source.readyState === 2 /* CLOSED */) {
+        this.fallBackFromStream();
+      } else {
+        console.warn("[Rollgate] SSE connection error, will reconnect...");
+      }
       this.emit("connection-error");
     };
   }
 
   private async fetchFlags(): Promise<void> {
+    await this.readFlags();
+    if (this.hasRead()) {
+      this.becomeReady();
+    }
+  }
+
+  private async readFlags(): Promise<void> {
     // Per user: an answer for the previous one is of no use to identify()
     const userVersion = this.userVersion;
     return this.dedup.dedupe(`fetch-flags:${userVersion}`, async () => {
@@ -754,10 +844,19 @@ export class RollgateBrowserClient {
 
       let statusCode = 0;
       let newETag: string | null = null;
+      const wasClosed = this.closed;
 
       try {
         const data = await this.circuitBreaker.execute(async () => {
           const result = await fetchWithRetry(async () => {
+            if (this.closed && !wasClosed) {
+              // Not retryable: close() ends the attempts
+              throw new RollgateError(
+                "Client closed",
+                "CLIENT_CLOSED",
+                ErrorCategory.INTERNAL,
+              );
+            }
             const controller = new AbortController();
             const timeoutId = setTimeout(
               () => controller.abort(),
@@ -819,6 +918,7 @@ export class RollgateBrowserClient {
           if (userVersion !== this.userVersion) {
             return this.readCurrentUser();
           }
+          this.emit("flags-fetched");
           return;
         }
 
@@ -849,6 +949,8 @@ export class RollgateBrowserClient {
         }
 
         const changedValues = this.applyValues(values ?? {}, userVersion);
+        this.initialized = true; // Listeners below may read the flags
+        this.updatePolling();
         for (const [key, value] of this.flags) {
           if (oldFlags.get(key) !== value || changedValues.has(key)) {
             this.emit("flag-changed", key, value);
@@ -856,6 +958,7 @@ export class RollgateBrowserClient {
         }
 
         this.emit("flags-updated", this.allFlags());
+        this.emit("flags-fetched");
       } catch (error) {
         const classifiedError =
           error instanceof RollgateError ? error : classifyError(error);
