@@ -3,7 +3,7 @@
  *
  * Thin wrapper around @rollgate/sdk-browser providing React-specific bindings:
  * - RollgateProvider (React Context)
- * - useFlag, useFlags, useRollgate hooks
+ * - useFlag, useFlagValue, useFlags, useRollgate hooks
  * - Feature component
  *
  * All HTTP, caching, circuit breaker logic is delegated to sdk-browser.
@@ -66,6 +66,8 @@ export interface RollgateConfig extends RollgateOptions {
 interface RollgateContextValue {
   /** Check if a flag is enabled */
   isEnabled: (flagKey: string, defaultValue?: boolean) => boolean;
+  /** Get a flag's value: string, number, JSON or boolean */
+  getValue: RollgateBrowserClient["getValue"];
   /** True while initial flags are loading */
   isLoading: boolean;
   /** True if there was an error fetching flags */
@@ -240,6 +242,14 @@ export function RollgateProvider({
     [],
   );
 
+  const getValue = useCallback(
+    <T,>(flagKey: string, defaultValue: T): T =>
+      clientRef.current
+        ? clientRef.current.getValue<T>(flagKey, defaultValue)
+        : defaultValue,
+    [],
+  );
+
   const identify = useCallback(async (newUser: UserContext): Promise<void> => {
     if (clientRef.current) {
       await clientRef.current.identify(newUser);
@@ -313,6 +323,7 @@ export function RollgateProvider({
 
   const value: RollgateContextValue = {
     isEnabled,
+    getValue,
     isLoading,
     isError,
     isStale,
@@ -353,6 +364,32 @@ export function useFlag(
   }
 
   return context.isEnabled(flagKey, defaultValue);
+}
+
+/**
+ * Hook to read a flag's value: string, number, JSON or boolean
+ *
+ * Returns defaultValue while loading, while the flags of a new user are read, when
+ * the flag is off or unknown, and when its value is not of the type of defaultValue.
+ * With a boolean default it answers like useFlag.
+ *
+ * @example
+ * ```tsx
+ * const headline = useFlagValue('homepage-headline', 'Welcome');
+ * ```
+ */
+export function useFlagValue(flagKey: string, defaultValue: string): string;
+export function useFlagValue(flagKey: string, defaultValue: number): number;
+export function useFlagValue(flagKey: string, defaultValue: boolean): boolean;
+export function useFlagValue<T>(flagKey: string, defaultValue: T): T;
+export function useFlagValue<T>(flagKey: string, defaultValue: T): T {
+  const context = useContext(RollgateContext);
+
+  if (!context) {
+    throw new Error("useFlagValue must be used within a RollgateProvider");
+  }
+
+  return context.getValue<T>(flagKey, defaultValue);
 }
 
 /**

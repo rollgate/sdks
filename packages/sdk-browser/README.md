@@ -70,6 +70,18 @@ await client.identify({
 });
 ```
 
+## Strings, Numbers and JSON
+
+```typescript
+const headline = client.getString("homepage-headline", "Welcome");
+const pageSize = client.getNumber("page-size", 20);
+const theme = client.getJSON("theme", { color: "blue" });
+```
+
+You get the default you pass when the flag is off or unknown, when its value is not of the type of the default, and until the flags of the current user are read. With a boolean default, `getValue` answers like `isEnabled`.
+
+The values of all your flags are sent to the browser, where anyone can read them: do not put secrets in a flag.
+
 ## API
 
 | Method                               | Description                              |
@@ -78,6 +90,11 @@ await client.identify({
 | `isReady()`                          | Check if client is initialized           |
 | `isEnabled(key, default?)`           | Check if a flag is enabled               |
 | `isEnabledDetail(key, default?)`     | Check flag with evaluation reason        |
+| `getString(key, default?)`           | Get a string flag value                  |
+| `getNumber(key, default?)`           | Get a number flag value                  |
+| `getJSON(key, default)`              | Get a JSON flag value                    |
+| `getValue(key, default)`             | Get a value of the type of the default   |
+| `getValueDetail(key, default)`       | Get a value with evaluation reason       |
 | `boolVariation(key, default?)`       | Alias for `isEnabled` (LD compatibility) |
 | `boolVariationDetail(key, default?)` | Alias for `isEnabledDetail`              |
 | `allFlags()`                         | Get all flags as object                  |
@@ -119,7 +136,7 @@ client.on("ready", () => {
   /* Client initialized */
 });
 client.on("flag-changed", (key, newValue) => {
-  /* Flag changed */
+  /* Turned on or off, or its value changed: newValue is the on/off state */
 });
 client.on("flags-updated", (flags) => {
   /* Flags refreshed */
