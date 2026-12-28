@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.6 (2026-12-28)
 
 - Fix: targeting rules and segments on email or on a custom attribute did not work, because flags were requested with the user ID only. Email and attributes now go with every flags request, in the `X-User-Context` header. Up to now they were sent to an endpoint that does not exist.
 - Check the flags that have such rules before upgrading: they now follow them. A rule on an attribute starts to match, and an "is not set" rule stops matching users who have the attribute.
