@@ -18,14 +18,14 @@ Official Java SDK for [Rollgate](https://rollgate.io) - Feature flags made simpl
 <dependency>
     <groupId>io.rollgate</groupId>
     <artifactId>rollgate-sdk</artifactId>
-    <version>1.1.0</version>
+    <version>1.2.5</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```groovy
-implementation 'io.rollgate:rollgate-sdk:1.1.0'
+implementation 'io.rollgate:rollgate-sdk:1.2.5'
 ```
 
 ## Quick Start
